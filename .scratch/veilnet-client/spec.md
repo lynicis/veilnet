@@ -1,6 +1,6 @@
 # Veilnet — experimental WireGuard client
 
-Design awaiting approval. Vocabulary: [Veilnet glossary](../../GLOSSARY.md).
+Approved. Vocabulary: [Veilnet glossary](../../GLOSSARY.md). [Implementation plan](../../docs/superpowers/plans/2027-01-01-veilnet-client.md).
 
 ## Intent and release boundary
 
