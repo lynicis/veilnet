@@ -1,0 +1,141 @@
+namespace veilnet
+
+priv fn control_test_peer(uid: u32) -> Identity {
+    Identity.from_peer_credentials(uid, false)
+}
+
+priv fn control_test_up(profile: str, timeout: u64) -> Request {
+    .Up { profile: profile.clone(), timeout, kill_switch: true, allow_lan: false }
+}
+
+test "control_authorizes_only_owner_or_admin_to_manage_session" {
+    let owner = control_test_peer(501)
+    let stranger = control_test_peer(502)
+    let admin = Identity.from_peer_credentials(503, true)
+    assert authorize(owner, .Some(owner), .Down(.None))
+    assert authorize(admin, .Some(owner), .Down(.None))
+    assert !authorize(stranger, .Some(owner), .Down(.None))
+    assert !authorize(stranger, .Some(owner), .Status(false))
+    assert authorize(stranger, .None, .Status(false))
+    assert !authorize(admin, .None, .List(false))
+    assert !authorize(admin, .None, .Import("home"))
+    assert !authorize(admin, .None, .Remove("home"))
+}
+
+test "control_decodes_and_encodes_metadata_without_cli_only_settings" {
+    let frame: [u8; 16] = [1, 1, 13, 3, 44, 1, 0, 0, 0, 0, 0, 0, 'h', 'o', 'm', 'e']
+    let request = decode_request(frame)?
+    let .Up { profile, timeout, kill_switch, allow_lan } = request else {
+        std.test.fail_msg("expected up metadata")
+        return
+    }
+    assert profile == "home"
+    assert timeout == 300
+    assert kill_switch && allow_lan
+    assert std.bytes.eq(encode_request(request)?.view_of(), frame)
+    let down: [u8; 7] = [1, 2, 4, 'h', 'o', 'm', 'e']
+    let stop = decode_request(down)?
+    assert stop is .Down(.Some(_))
+    assert std.bytes.eq(encode_request(stop)?.view_of(), down)
+    let status: [u8; 3] = [1, 3, 0]
+    assert decode_request(status)? is .Status
+}
+
+test "control_rejects_oversize_truncated_unsupported_or_privilege_bearing_frames" {
+    let oversized: [u8; 77] = [0; 77]
+    assert (try { decode_request(oversized)?; false } catch { ControlError.FrameTooLarge => true, _ => false })
+    let truncated: [u8; 15] = [1, 1, 13, 0, 15, 0, 0, 0, 0, 0, 0, 0, 'h', 'o', 'm']
+    assert (try { decode_request(truncated)?; false } catch { ControlError.InvalidFrame => true, _ => false })
+    let foreign_version: [u8; 3] = [2, 3, 0]
+    assert (try { decode_request(foreign_version)?; false } catch { ControlError.InvalidFrame => true, _ => false })
+    let local_command: [u8; 3] = [1, 4, 0]
+    assert (try { decode_request(local_command)?; false } catch { ControlError.InvalidFrame => true, _ => false })
+    let claimed_uid: [u8; 7] = [1, 3, 4, 245, 1, 0, 0]
+    assert (try { decode_request(claimed_uid)?; false } catch { ControlError.InvalidFrame => true, _ => false })
+    let claimed_admin: [u8; 13] = [1, 1, 10, 128, 15, 0, 0, 0, 0, 0, 0, 0, 'h']
+    assert (try { decode_request(claimed_admin)?; false } catch { ControlError.InvalidFrame => true, _ => false })
+    let privileged_path: [u8; 16] = [1, 1, 13, 0, 15, 0, 0, 0, 0, 0, 0, 0, '/', 'e', 't', 'c']
+    assert (try { decode_request(privileged_path)?; false } catch { ControlError.InvalidProfile => true, _ => false })
+    let raw_timeout: [u8; 13] = [1, 1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'h']
+    assert (try { decode_request(raw_timeout)?; false } catch { ControlError.InvalidTimeout => true, _ => false })
+}
+
+test "control_requires_authenticated_peer_and_revalidates_structured_requests" {
+    let control = ControlState.new()
+    defer { ControlState.close(move control) }
+    let peer = control_test_peer(501)
+    let valid = control_test_up("home", 15)
+    let malformed: [u8; 2] = [1, 1]
+    assert (try { control.admit_frame(.None, malformed)?; false } catch { ControlError.Unauthenticated => true, _ => false })
+    assert (try { control.admit(.None, valid)?; false } catch { ControlError.Unauthenticated => true, _ => false })
+    for bad in ["../home", "C:\\secret", "name;command", "name=", "name\0", "", "é", "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm"] {
+        let request = control_test_up(bad, 15)
+        assert (try { control.admit(.Some(peer), request)?; false } catch { ControlError.InvalidProfile => true, _ => false })
+        assert (try { encode_request(request)?; false } catch { ControlError.InvalidProfile => true, _ => false })
+    }
+    assert (try { control.admit(.Some(peer), control_test_up("home", 0))?; false } catch { ControlError.InvalidTimeout => true, _ => false })
+    assert (try { control.admit(.Some(peer), .Down(.Some("../home")))?; false } catch { ControlError.InvalidProfile => true, _ => false })
+    assert control.admit(.Some(peer), .Status)? == Admission.Inspect(.None)
+    assert control.admit(.Some(peer), .Down(.None))? == Admission.Idle
+    let frame: [u8; 13] = [1, 1, 10, 1, 15, 0, 0, 0, 0, 0, 0, 0, 'h']
+    let (decoded, admission) = control.admit_frame(.Some(peer), frame)?
+    assert decoded is .Up { profile: "h", .. }
+    assert admission is .Start(_)
+}
+
+@timeout(ms: 3000)
+test "control_concurrent_claims_have_one_winner" {
+    provide { std.tasks.PoolTasks } {
+        let control = ControlState.new()
+        defer { ControlState.close(move control) }
+        let ready = std.sync.Latch.new(2)
+        scope {
+            let left = fork {
+                ready.arrive_and_wait()
+                control_test_claim(control, 501, "left")
+            }
+            let right = fork {
+                ready.arrive_and_wait()
+                control_test_claim(control, 502, "right")
+            }
+            let a = std.tasks.Task.join_ok(move left)
+            let b = std.tasks.Task.join_ok(move right)
+            assert (a, b) == (1, 0) || (a, b) == (0, 1)
+            let owner = control_test_peer(if a == 1 { 501 } else { 502 })
+            let other = control_test_peer(if a == 1 { 502 } else { 501 })
+            assert control.admit(.Some(owner), .Status)? is .Inspect(.Some(_))
+            assert (try { control.admit(.Some(other), .Down(.None))?; false } catch { ControlError.Unauthorized => true, _ => false })
+        }
+    }
+}
+
+priv fn control_test_claim(control: ControlState, uid: u32, name: str) -> u8 {
+    try {
+        if control.admit(.Some(control_test_peer(uid)), control_test_up(name, 15))? is .Start(_) { 1 } else { 2 }
+    } catch { ControlError.SessionConflict => 0, _ => 2 }
+}
+
+test "control_cleanup_retains_claim_until_completion_and_rejects_stale_tickets" {
+    let control = ControlState.new()
+    defer { ControlState.close(move control) }
+    let owner = control_test_peer(501)
+    let stranger = control_test_peer(502)
+    let admin = Identity.from_peer_credentials(503, true)
+    let up = control_test_up("home", 15)
+    let .Start(session) = control.admit(.Some(owner), up)? else { fail ControlError.StaleSession }
+    assert control.admit(.Some(owner), .Status)? == Admission.Inspect(.Some(session))
+    assert (try { control.admit(.Some(stranger), .Down(.Some("home")))?; false } catch { ControlError.Unauthorized => true, _ => false })
+    assert (try { control.admit(.Some(admin), .Down(.Some("other")))?; false } catch { ControlError.ProfileMismatch => true, _ => false })
+    let .Stop(first) = control.admit(.Some(admin), .Down(.Some("home")))? else { fail ControlError.StaleSession }
+    assert first.session == session
+    assert (try { control.begin_cleanup(session)?; false } catch { ControlError.CleanupInProgress => true, _ => false })
+    control.finish_cleanup(first, false)?
+    assert (try { control.admit(.Some(admin), up)?; false } catch { ControlError.SessionConflict => true, _ => false })
+    let retry = control.begin_cleanup(session)?
+    assert (try { control.finish_cleanup(first, true)?; false } catch { ControlError.StaleSession => true, _ => false })
+    control.finish_cleanup(retry, true)?
+    let .Start(next) = control.admit(.Some(stranger), up)? else { fail ControlError.StaleSession }
+    assert next != session
+    assert (try { control.finish_cleanup(retry, true)?; false } catch { ControlError.StaleSession => true, _ => false })
+    assert control.admit(.Some(stranger), .Status)? == Admission.Inspect(.Some(next))
+}

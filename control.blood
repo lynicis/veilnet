@@ -1,0 +1,241 @@
+namespace veilnet
+
+@derive(Copy)
+pub struct Identity {
+    priv uid: u32,
+    priv administrator: bool,
+}
+
+// Only the transport creates identities, from OS credentials and administrator policy.
+pub fn Identity.from_peer_credentials(uid: u32, administrator: bool) -> Identity {
+    Identity { uid, administrator }
+}
+
+pub enum Request {
+    Up { profile: str, timeout: u64, kill_switch: bool, allow_lan: bool },
+    Down(Option<str>),
+    Status,
+}
+
+pub enum ControlError {
+    Unauthenticated, Unauthorized, InvalidFrame, FrameTooLarge, InvalidProfile, InvalidTimeout,
+    SessionConflict, ProfileMismatch, CleanupInProgress, StaleSession, GenerationExhausted,
+}
+
+priv fn control_can_manage(caller: Identity, owner: Option<Identity>) -> bool {
+    match owner {
+        .Some(current) => caller.uid == current.uid || caller.administrator,
+        .None => true,
+    }
+}
+
+pub fn authorize(caller: Identity, owner: Option<Identity>, command: Command) -> bool {
+    match command {
+        .Up(_) => owner is .None,
+        .Down(_) | .Status(_) => control_can_manage(caller, owner),
+        .Import(_) | .List(_) | .Remove(_) => false,
+    }
+}
+
+priv const CONTROL_MAX_PROFILE: u64 = 64
+priv const CONTROL_HEADER: u64 = 3
+priv const CONTROL_UP_PREFIX: u64 = 9
+priv const CONTROL_VERSION: u8 = 1
+priv const CONTROL_UP: u8 = 1
+priv const CONTROL_DOWN: u8 = 2
+priv const CONTROL_STATUS: u8 = 3
+pub const CONTROL_MAX_FRAME: u64 = CONTROL_HEADER + CONTROL_UP_PREFIX + CONTROL_MAX_PROFILE
+
+priv fn control_check_profile(profile: [u8]) fails { ControlError } {
+    if profile.len() == 0 || profile.len() > CONTROL_MAX_PROFILE || !std.text.is_ascii_alnum(profile[0]) {
+        fail .InvalidProfile
+    }
+    for b in profile[1..] {
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { fail .InvalidProfile }
+    }
+}
+
+priv fn control_read_profile(bytes: [u8]) -> str fails { ControlError } {
+    control_check_profile(bytes)?
+    try { std.bytes.to_str_ascii(bytes)? } catch { std.Malformed { .. } => fail .InvalidProfile }
+}
+
+priv fn control_check_timeout(seconds: u64) fails { ControlError } {
+    if seconds == 0 { fail .InvalidTimeout }
+}
+
+// The fixed header is version, operation, and body length. No extension fields are accepted.
+pub fn decode_request(frame: [u8]) -> Request fails { ControlError } {
+    if frame.len() > CONTROL_MAX_FRAME { fail .FrameTooLarge }
+    if frame.len() < CONTROL_HEADER || frame[0] != CONTROL_VERSION || frame[2].to_u64() != frame.len() - CONTROL_HEADER {
+        fail .InvalidFrame
+    }
+    let body = frame[CONTROL_HEADER..]
+    match frame[1] {
+        CONTROL_UP => {
+            if body.len() < CONTROL_UP_PREFIX || body[0] > 3 { fail .InvalidFrame }
+            let timeout = std.bytes.load_u64_le(body, 1)
+            control_check_timeout(timeout)?
+            .Up {
+                profile: control_read_profile(body[CONTROL_UP_PREFIX..])?,
+                timeout,
+                kill_switch: (body[0] & 1) != 0,
+                allow_lan: (body[0] & 2) != 0,
+            }
+        },
+        CONTROL_DOWN => .Down(if body.len() == 0 { .None } else { .Some(control_read_profile(body)?) }),
+        CONTROL_STATUS if body.len() == 0 => .Status,
+        _ => fail .InvalidFrame,
+    }
+}
+
+priv fn control_validate(request: Request) fails { ControlError } {
+    match request {
+        .Up { profile, timeout, .. } => {
+            control_check_profile(profile)?
+            control_check_timeout(timeout)?
+        },
+        .Down(.Some(profile)) => control_check_profile(profile)?,
+        .Down(.None) | .Status => (),
+    }
+}
+
+priv fn control_frame(operation: u8, size: u64) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.with_capacity(CONTROL_HEADER + size)
+    frame.push_byte(CONTROL_VERSION)
+    frame.push_byte(operation)
+    frame.push_byte(size.to_u8())
+    frame
+}
+
+pub fn encode_request(request: Request) -> std.bytes.Bytes fails { ControlError } {
+    control_validate(request)?
+    match request {
+        .Up { profile, timeout, kill_switch, allow_lan } => {
+            let frame = control_frame(CONTROL_UP, CONTROL_UP_PREFIX + profile.len())
+            frame.push_byte((if kill_switch { 1 } else { 0 }) | (if allow_lan { 2 } else { 0 }))
+            frame.push_u64_le(timeout)
+            frame.push_str(profile)
+            frame
+        },
+        .Down(.Some(profile)) => {
+            let frame = control_frame(CONTROL_DOWN, profile.len())
+            frame.push_str(profile)
+            frame
+        },
+        .Down(.None) => control_frame(CONTROL_DOWN, 0),
+        .Status => control_frame(CONTROL_STATUS, 0),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SessionId { priv generation: u64 }
+
+@derive(Copy, Eq)
+pub struct CleanupTicket { pub session: SessionId, priv attempt: u64 }
+
+// These are permissions for service work, not outcomes of setup or cleanup.
+@derive(Copy, Eq)
+pub enum Admission { Start(SessionId), Stop(CleanupTicket), Inspect(Option<SessionId>), Idle }
+
+priv struct ControlSession { id: SessionId, owner: Identity, profile: str }
+priv struct ControlSlot {
+    generation: u64,
+    session: Option<ControlSession>,
+    cleanup: Option<CleanupTicket>,
+}
+
+pub struct ControlState { priv slot: std.sync.Mutex<ControlSlot> }
+
+pub fn ControlState.new() -> ControlState {
+    ControlState { slot: std.sync.Mutex.new(ControlSlot { generation: 0, session: .None, cleanup: .None }) }
+}
+
+pub fn ControlState.close(move state: ControlState) {
+    let ControlState { slot } = move state
+    let _ = std.sync.Mutex.into_inner(move slot)
+}
+
+pub fn ControlState.admit_frame(state: ControlState, caller: Option<Identity>, frame: [u8]) -> (Request, Admission) fails { ControlError } {
+    let .Some(peer) = caller else { fail .Unauthenticated }
+    let request = decode_request(frame)?
+    let admission = state.admit_validated(peer, request)?
+    (move request, admission)
+}
+
+pub fn ControlState.admit(state: ControlState, caller: Option<Identity>, request: Request) -> Admission fails { ControlError } {
+    let .Some(peer) = caller else { fail .Unauthenticated }
+    control_validate(request)?
+    state.admit_validated(peer, request)?
+}
+
+priv fn ControlState.admit_validated(state: ControlState, caller: Identity, request: Request) -> Admission fails { ControlError } {
+    let outcome: Result<Admission, ControlError> = state.slot.with { mut slot =>
+        try {
+            match request {
+                .Up { profile, .. } => {
+                    if slot.session is .Some(_) { fail .SessionConflict }
+                    let id = SessionId { generation: control_next(mut slot)? }
+                    slot.session = .Some(ControlSession { id, owner: caller, profile: profile.clone() })
+                    Admission.Start(id)
+                },
+                .Down(profile) => match slot.session {
+                    .None => .Idle,
+                    .Some(current) => {
+                        if !control_can_manage(caller, .Some(current.owner)) { fail .Unauthorized }
+                        if profile is .Some(name) && name != current.profile { fail .ProfileMismatch }
+                        let session = current.id
+                        .Stop(control_take_cleanup(mut slot, session)?)
+                    },
+                },
+                .Status => match slot.session {
+                    .None => .Inspect(.None),
+                    .Some(current) => {
+                        if !control_can_manage(caller, .Some(current.owner)) { fail .Unauthorized }
+                        .Inspect(.Some(current.id))
+                    },
+                },
+            }
+        }
+    }
+    outcome?
+}
+
+priv fn control_next(mut slot: ControlSlot) -> u64 fails { ControlError } {
+    if slot.generation == std.u64.MAX { fail .GenerationExhausted }
+    slot.generation = slot.generation + 1
+    slot.generation
+}
+
+priv fn control_take_cleanup(mut slot: ControlSlot, session: SessionId) -> CleanupTicket fails { ControlError } {
+    if slot.cleanup is .Some(_) { fail .CleanupInProgress }
+    let ticket = CleanupTicket { session, attempt: control_next(mut slot)? }
+    slot.cleanup = .Some(ticket)
+    ticket
+}
+
+// Internal lifecycle rollback competes with an explicit down for the same cleanup ticket.
+pub fn ControlState.begin_cleanup(state: ControlState, session: SessionId) -> CleanupTicket fails { ControlError } {
+    let outcome: Result<CleanupTicket, ControlError> = state.slot.with { mut slot =>
+        try {
+            if slot.session is .Some(current) && current.id == session {
+                control_take_cleanup(mut slot, session)?
+            } else {
+                fail .StaleSession
+            }
+        }
+    }
+    outcome?
+}
+
+// A failed cleanup releases the ticket, not the owner; a later authorized down can retry.
+pub fn ControlState.finish_cleanup(state: ControlState, ticket: CleanupTicket, released: bool) fails { ControlError } {
+    let outcome: Result<(), ControlError> = state.slot.with { mut slot =>
+        try {
+            if slot.cleanup != Option.Some(ticket) { fail .StaleSession }
+            if released { slot.session = .None }
+            slot.cleanup = .None
+        }
+    }
+    outcome?
+}
