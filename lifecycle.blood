@@ -1,0 +1,293 @@
+namespace veilnet
+
+@derive(Copy, Eq)
+pub enum Change { Protection, Transport, Adapter, Routes, Dns }
+
+// FailedAfterApply means the recovery journal still owns changes from the failed step.
+@derive(Copy)
+pub enum ApplyOutcome { Unchanged, Applied, Failed, FailedAfterApply }
+
+@derive(Copy)
+pub enum StopReason { Requested, ControllerLost, TimedOut, EndpointFailed, ApplyFailed(Change), HandshakeFailed }
+
+@derive(Copy)
+pub enum Refusal { Busy, Unauthorized, TargetMismatch, StaleAttempt, InvalidTimeout }
+
+// The service supplies authenticated identity and effect completions. All `now` values
+// are nanoseconds from one monotonic clock; `reported_at` is only for display.
+pub enum Event {
+    Begin { attempt: u64, owner: u64, now: u64, options: Up },
+    EndpointResolved { attempt: u64, now: u64, ready: bool },
+    Applied { attempt: u64, change: Change, now: u64, outcome: ApplyOutcome },
+    Authenticated { attempt: u64, now: u64, reported_at: u64 },
+    HandshakeFailed { attempt: u64 },
+    Clock { attempt: u64, now: u64 },
+    ContactLost { attempt: u64 },
+    NetworkChanged { attempt: u64 },
+    Traffic { attempt: u64, rx_bytes: u64, tx_bytes: u64 },
+    Down { uid: u64, administrator: bool, target: Option<str> },
+    CtrlC { uid: u64, attempt: u64 },
+    ControllerLost { attempt: u64 },
+    Restored { attempt: u64, change: Change, restored: bool },
+}
+
+@derive(Copy)
+pub enum Action {
+    ResolveEndpoint(u64),
+    Apply { attempt: u64, change: Change },
+    StartHandshake(u64),
+    Activated(u64),
+    RetryPeer { attempt: u64, refresh_route: bool },
+    StopForwarding(u64),
+    Restore { attempt: u64, change: Change },
+    EraseSession(u64),
+    Stopped { attempt: u64, reason: StopReason },
+    CleanupFailed { attempt: u64, change: Change, reason: StopReason },
+    Refused(Refusal),
+    AlreadyDown,
+}
+
+@derive(Copy)
+priv enum Pending { Idle, Endpoint, Apply(Change), Restore(Change) }
+
+pub struct Connection {
+    priv attempt: Option<u64>,
+    priv owner_uid: Option<u64>,
+    priv up: Option<Up>,
+    priv started_at: u64,
+    priv phase: Phase,
+    priv pending: Pending,
+    priv handshake_started: bool,
+    priv setup_complete: bool,
+    priv controller_attached: bool,
+    priv last_handshake: Option<u64>,
+    priv rx_bytes: u64,
+    priv tx_bytes: u64,
+    priv applied: [Change; 5],
+    priv applied_count: u64,
+    priv stop: Option<StopReason>,
+    priv erased: bool,
+}
+
+pub fn Connection.disconnected() -> Connection {
+    Connection {
+        attempt: .None, owner_uid: .None, up: .None, started_at: 0,
+        phase: .Disconnected, pending: .Idle, handshake_started: false, setup_complete: false,
+        controller_attached: false, last_handshake: .None, rx_bytes: 0, tx_bytes: 0,
+        applied: [.Protection, .Protection, .Protection, .Protection, .Protection],
+        applied_count: 0, stop: .None, erased: false,
+    }
+}
+
+pub fn Connection.owner(state: Connection) -> Option<u64> { state.owner_uid }
+
+pub fn Connection.options(state: Connection) -> view Option<Up> from { state } { state.up }
+
+pub fn Connection.status(state: Connection) -> Status {
+    Status {
+        phase: state.phase,
+        profile: if state.up is .Some(up) { .Some(up.target.clone()) } else { .None },
+        engine: if state.owner_uid.is_some() { .Some("blood") } else { .None },
+        last_handshake: state.last_handshake,
+        rx_bytes: state.rx_bytes,
+        tx_bytes: state.tx_bytes,
+    }
+}
+
+// Execute actions in order. Apply/Restore each complete once, even when shutdown overtakes an Apply.
+pub fn transition(mut state: Connection, event: Event) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    match event {
+        .Begin { attempt, owner, now, options } => {
+            if state.owner_uid.is_some() { return [.Refused(.Busy)] }
+            if state.attempt is .Some(previous) && attempt <= previous { return [.Refused(.StaleAttempt)] }
+            if options.timeout == 0 { return [.Refused(.InvalidTimeout)] }
+            state.attempt = .Some(attempt)
+            state.owner_uid = .Some(owner)
+            state.up = .Some(options.clone())
+            state.started_at = now
+            state.phase = .Starting
+            state.pending = .Endpoint
+            state.controller_attached = options.foreground
+            actions.push(.ResolveEndpoint(attempt))
+        }
+        .EndpointResolved { attempt, now, ready } => {
+            if !lifecycle_matches(state, attempt) || !(state.pending is .Endpoint) { return actions }
+            state.pending = .Idle
+            if lifecycle_expired(state, now) {
+                lifecycle_stop(mut state, attempt, .TimedOut, mut actions)
+            } else if !ready {
+                lifecycle_stop(mut state, attempt, .EndpointFailed, mut actions)
+            } else {
+                lifecycle_apply(mut state, attempt, .Protection, mut actions)
+            }
+        }
+        .Applied { attempt, change, now, outcome } => {
+            if !lifecycle_matches(state, attempt) { return actions }
+            if !(state.pending is .Apply(expected) && expected == change) { return actions }
+            state.pending = .Idle
+            if outcome is .Applied | .FailedAfterApply {
+                state.applied[state.applied_count] = change
+                state.applied_count = state.applied_count + 1
+            }
+            if state.stop.is_some() {
+                lifecycle_restore_next(mut state, attempt, mut actions)
+            } else if lifecycle_expired(state, now) {
+                lifecycle_stop(mut state, attempt, .TimedOut, mut actions)
+            } else if outcome is .Failed | .FailedAfterApply {
+                lifecycle_stop(mut state, attempt, .ApplyFailed(change), mut actions)
+            } else {
+                match change {
+                    .Protection => lifecycle_apply(mut state, attempt, .Transport, mut actions),
+                    .Transport => lifecycle_apply(mut state, attempt, .Adapter, mut actions),
+                    .Adapter => {
+                        state.handshake_started = true
+                        actions.push(.StartHandshake(attempt))
+                        lifecycle_apply(mut state, attempt, .Routes, mut actions)
+                    }
+                    .Routes => lifecycle_apply(mut state, attempt, .Dns, mut actions),
+                    .Dns => {
+                        state.setup_complete = true
+                        lifecycle_activate(mut state, attempt, mut actions)
+                    }
+                }
+            }
+        }
+        .Authenticated { attempt, now, reported_at } => {
+            if !lifecycle_matches(state, attempt) || !state.handshake_started || state.stop.is_some() { return actions }
+            if lifecycle_expired(state, now) {
+                lifecycle_stop(mut state, attempt, .TimedOut, mut actions)
+            } else {
+                state.last_handshake = .Some(reported_at)
+                if state.phase is .Reconnecting {
+                    state.phase = .Active
+                } else {
+                    lifecycle_activate(mut state, attempt, mut actions)
+                }
+            }
+        }
+        .HandshakeFailed { attempt } => {
+            if lifecycle_matches(state, attempt) && state.phase is .Starting && state.handshake_started {
+                lifecycle_stop(mut state, attempt, .HandshakeFailed, mut actions)
+            }
+        }
+        .Clock { attempt, now } => {
+            if lifecycle_matches(state, attempt) && lifecycle_expired(state, now) {
+                lifecycle_stop(mut state, attempt, .TimedOut, mut actions)
+            }
+        }
+        .ContactLost { attempt } => {
+            if lifecycle_matches(state, attempt) && state.phase is .Active {
+                state.phase = .Reconnecting
+                actions.push(.RetryPeer { attempt, refresh_route: false })
+            }
+        }
+        .NetworkChanged { attempt } => {
+            if lifecycle_matches(state, attempt) && state.phase is .Active | .Reconnecting {
+                state.phase = .Reconnecting
+                actions.push(.RetryPeer { attempt, refresh_route: true })
+            }
+        }
+        .Traffic { attempt, rx_bytes, tx_bytes } => {
+            if lifecycle_matches(state, attempt) && state.phase is .Active | .Reconnecting {
+                state.rx_bytes = std.num.max(state.rx_bytes, rx_bytes)
+                state.tx_bytes = std.num.max(state.tx_bytes, tx_bytes)
+            }
+        }
+        .Down { uid, administrator, target } => {
+            let .Some(owner) = state.owner_uid else { return [.AlreadyDown] }
+            if !administrator && uid != owner { return [.Refused(.Unauthorized)] }
+            if target is .Some(name) && state.up is .Some(up) && name != up.target { return [.Refused(.TargetMismatch)] }
+            if state.attempt is .Some(attempt) {
+                if state.stop.is_some() {
+                    if !(state.pending is .Idle) { return [.Refused(.Busy)] }
+                    state.stop = .Some(.Requested)
+                    lifecycle_restore_next(mut state, attempt, mut actions)
+                } else {
+                    lifecycle_stop(mut state, attempt, .Requested, mut actions)
+                }
+            }
+        }
+        .CtrlC { uid, attempt } => {
+            if lifecycle_matches(state, attempt) && state.controller_attached && state.owner_uid == .Some(uid) {
+                lifecycle_stop(mut state, attempt, .Requested, mut actions)
+            }
+        }
+        .ControllerLost { attempt } => {
+            if lifecycle_matches(state, attempt) && state.controller_attached {
+                state.controller_attached = false
+                if state.phase is .Starting {
+                    lifecycle_stop(mut state, attempt, .ControllerLost, mut actions)
+                }
+            }
+        }
+        .Restored { attempt, change, restored } => {
+            if !lifecycle_matches(state, attempt) { return actions }
+            if !(state.pending is .Restore(expected) && expected == change) { return actions }
+            state.pending = .Idle
+            if restored {
+                state.applied_count = state.applied_count - 1
+                lifecycle_restore_next(mut state, attempt, mut actions)
+            } else if state.stop is .Some(reason) {
+                lifecycle_erase(mut state, attempt, mut actions)
+                actions.push(.CleanupFailed { attempt, change, reason })
+            }
+        }
+    }
+    actions
+}
+
+priv fn lifecycle_matches(state: Connection, attempt: u64) -> bool {
+    state.attempt == .Some(attempt) && state.owner_uid.is_some()
+}
+
+priv fn lifecycle_expired(state: Connection, now: u64) -> bool {
+    if !(state.phase is .Starting) || state.last_handshake.is_some() { return false }
+    // Compare elapsed seconds without overflowing a deadline sum or converting timeout to ns.
+    if state.up is .Some(up) && now >= state.started_at {
+        return (now - state.started_at) / 1000000000 >= up.timeout
+    }
+    false
+}
+
+priv fn lifecycle_apply(mut state: Connection, attempt: u64, change: Change, mut actions: Vec<Action>) {
+    state.pending = .Apply(change)
+    actions.push(.Apply { attempt, change })
+}
+
+priv fn lifecycle_activate(mut state: Connection, attempt: u64, mut actions: Vec<Action>) {
+    if state.phase is .Starting && state.setup_complete && state.last_handshake.is_some() {
+        state.phase = .Active
+        actions.push(.Activated(attempt))
+    }
+}
+
+priv fn lifecycle_stop(mut state: Connection, attempt: u64, reason: StopReason, mut actions: Vec<Action>) {
+    if state.stop.is_some() { return }
+    state.stop = .Some(reason)
+    state.phase = .Protected
+    state.controller_attached = false
+    actions.push(.StopForwarding(attempt))
+    // An in-flight mutation may still land and must be journaled before reversing it.
+    if !(state.pending is .Apply(_)) { lifecycle_restore_next(mut state, attempt, mut actions) }
+}
+
+priv fn lifecycle_restore_next(mut state: Connection, attempt: u64, mut actions: Vec<Action>) {
+    if state.applied_count > 0 {
+        let change = state.applied[state.applied_count - 1]
+        state.pending = .Restore(change)
+        actions.push(.Restore { attempt, change })
+    } else if state.stop is .Some(reason) {
+        lifecycle_erase(mut state, attempt, mut actions)
+        actions.push(.Stopped { attempt, reason })
+        state = Connection.disconnected()
+        state.attempt = .Some(attempt)
+    }
+}
+
+priv fn lifecycle_erase(mut state: Connection, attempt: u64, mut actions: Vec<Action>) {
+    if !state.erased {
+        state.erased = true
+        actions.push(.EraseSession(attempt))
+    }
+}

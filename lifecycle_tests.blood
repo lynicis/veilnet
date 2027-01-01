@@ -1,0 +1,259 @@
+namespace veilnet
+
+priv fn lifecycle_ns(seconds: u64) -> u64 { seconds * 1000000000 }
+
+priv fn lifecycle_begin(mut state: Connection, attempt: u64, seconds: u64, options: Up) -> Vec<Action> {
+    transition(mut state, .Begin { attempt, owner: 4294967297, now: lifecycle_ns(seconds), options: options.clone() })
+}
+
+priv fn lifecycle_options(timeout: u64, foreground: bool) -> Up {
+    Up { target: "home", foreground, timeout, kill_switch: true, allow_lan: true, verbosity: .Verbose }
+}
+
+priv fn lifecycle_applied(mut state: Connection, change: Change, outcome: ApplyOutcome, seconds: u64) -> Vec<Action> {
+    transition(mut state, .Applied { attempt: 7, change, outcome, now: lifecycle_ns(seconds) })
+}
+
+priv fn lifecycle_route_setup(mut state: Connection, now: u64) {
+    assert transition(mut state, .EndpointResolved { attempt: 7, now: lifecycle_ns(now), ready: true })[0] is .Apply { attempt: 7, change: .Protection }
+    assert lifecycle_applied(mut state, .Protection, .Applied, now)[0] is .Apply { attempt: 7, change: .Transport }
+    assert lifecycle_applied(mut state, .Transport, .Applied, now)[0] is .Apply { attempt: 7, change: .Adapter }
+    let actions = lifecycle_applied(mut state, .Adapter, .Applied, now)
+    assert actions[0] is .StartHandshake(7)
+    assert actions[1] is .Apply { attempt: 7, change: .Routes }
+    assert lifecycle_applied(mut state, .Routes, .Applied, now)[0] is .Apply { attempt: 7, change: .Dns }
+}
+
+priv fn lifecycle_auth(mut state: Connection, attempt: u64, seconds: u64, reported_at: u64) -> Vec<Action> {
+    transition(mut state, .Authenticated { attempt, now: lifecycle_ns(seconds), reported_at })
+}
+
+priv fn lifecycle_down(mut state: Connection, uid: u64, administrator: bool, target: Option<str>) -> Vec<Action> {
+    transition(mut state, .Down { uid, administrator, target: target.clone() })
+}
+
+priv fn lifecycle_restore(mut state: Connection, change: Change, restored: bool) -> Vec<Action> {
+    transition(mut state, .Restored { attempt: 7, change, restored })
+}
+
+test "lifecycle_activation_requires_contact_and_setup_in_both_orders" {
+    for contact_first in [false, true] {
+        let state = Connection.disconnected()
+        assert lifecycle_begin(mut state, 7, 100, lifecycle_options(15, false))[0] is .ResolveEndpoint(7)
+        lifecycle_route_setup(mut state, 101)
+        let first = if contact_first { lifecycle_auth(mut state, 7, 102, 700) }
+            else { lifecycle_applied(mut state, .Dns, .Unchanged, 102) }
+        assert first.is_empty()
+        assert state.status().phase is .Starting
+        let second = if contact_first { lifecycle_applied(mut state, .Dns, .Unchanged, 103) }
+            else { lifecycle_auth(mut state, 7, 103, 700) }
+        assert second.len() == 1
+        assert second[0] is .Activated(7)
+        let status = state.status()
+        assert status.phase is .Active
+        assert status.profile is .Some("home")
+        assert status.engine is .Some("blood")
+        assert status.last_handshake is .Some(700)
+        assert lifecycle_auth(mut state, 7, 104, 701).is_empty()
+    }
+}
+
+test "lifecycle_default_timeout_reverses_provisional_changes_at_fifteen_seconds" {
+    let state = Connection.disconnected()
+    let .Up(options) = parse_command(["up", "home", "--kill-switch"])? else { assert false; return }
+    lifecycle_begin(mut state, 7, 100, options)
+    lifecycle_route_setup(mut state, 101)
+    lifecycle_applied(mut state, .Dns, .Unchanged, 102)
+    assert transition(mut state, .Clock { attempt: 7, now: lifecycle_ns(115) - 1 }).is_empty()
+    let expired = transition(mut state, .Clock { attempt: 7, now: lifecycle_ns(115) })
+    assert expired[0] is .StopForwarding(7)
+    assert expired[1] is .Restore { attempt: 7, change: .Routes }
+    assert lifecycle_restore(mut state, .Routes, true)[0] is .Restore { attempt: 7, change: .Adapter }
+    assert lifecycle_restore(mut state, .Adapter, true)[0] is .Restore { attempt: 7, change: .Transport }
+    assert lifecycle_restore(mut state, .Transport, true)[0] is .Restore { attempt: 7, change: .Protection }
+    let finished = lifecycle_restore(mut state, .Protection, true)
+    assert finished[0] is .EraseSession(7)
+    assert finished[1] is .Stopped { attempt: 7, reason: .TimedOut }
+    assert state.status().phase is .Disconnected
+}
+
+test "lifecycle_timeout_override_checks_late_contact_even_before_timer_delivery" {
+    for contact_at in [129u64, 130] {
+        let state = Connection.disconnected()
+        let .Up(options) = parse_command(["up", "home", "--timeout", "30", "--kill-switch"])? else { assert false; return }
+        lifecycle_begin(mut state, 7, 100, options)
+        lifecycle_route_setup(mut state, 101)
+        lifecycle_applied(mut state, .Dns, .Unchanged, 102)
+        assert transition(mut state, .Clock { attempt: 7, now: lifecycle_ns(115) }).is_empty()
+        let contact = lifecycle_auth(mut state, 7, contact_at, 700)
+        if contact_at == 129 {
+            assert contact[0] is .Activated(7)
+        } else {
+            assert contact[0] is .StopForwarding(7)
+            assert contact[1] is .Restore { attempt: 7, change: .Routes }
+        }
+    }
+}
+
+test "lifecycle_timeout_handles_large_values_and_early_authenticated_contact" {
+    let state = Connection.disconnected()
+    lifecycle_begin(mut state, 7, 2, lifecycle_options(std.u64.MAX, false))
+    assert transition(mut state, .Clock { attempt: 7, now: 1 }).is_empty()
+    assert transition(mut state, .Clock { attempt: 7, now: std.u64.MAX }).is_empty()
+    assert state.status().phase is .Starting
+
+    let contacted = Connection.disconnected()
+    lifecycle_begin(mut contacted, 7, 100, lifecycle_options(15, false))
+    lifecycle_route_setup(mut contacted, 101)
+    assert lifecycle_auth(mut contacted, 7, 114, 701).is_empty()
+    assert transition(mut contacted, .Clock { attempt: 7, now: std.u64.MAX - 1 }).is_empty()
+    assert transition(mut contacted, .Applied { attempt: 7, change: .Dns, now: std.u64.MAX, outcome: .Applied })[0] is .Activated(7)
+}
+
+test "lifecycle_setup_failure_at_each_position_rolls_back_only_applied_changes" {
+    let failed_endpoint = Connection.disconnected()
+    lifecycle_begin(mut failed_endpoint, 7, 100, lifecycle_options(15, false))
+    let failed = transition(mut failed_endpoint, .EndpointResolved { attempt: 7, now: lifecycle_ns(101), ready: false })
+    assert failed[0] is .StopForwarding(7)
+    assert failed[1] is .EraseSession(7)
+    assert failed[2] is .Stopped { attempt: 7, reason: .EndpointFailed }
+
+    let changes: [Change] = [.Protection, .Transport, .Adapter, .Routes, .Dns]
+    for after_apply in [false, true] {
+        for fail_at in 0..changes.len() {
+            let state = Connection.disconnected()
+            lifecycle_begin(mut state, 7, 100, lifecycle_options(15, false))
+            transition(mut state, .EndpointResolved { attempt: 7, now: lifecycle_ns(101), ready: true })
+            for i in 0..fail_at { lifecycle_applied(mut state, changes[i], .Applied, 101) }
+            if fail_at >= 3 { lifecycle_auth(mut state, 7, 101, 700) }
+            let outcome: ApplyOutcome = if after_apply { .FailedAfterApply } else { .Failed }
+            let actions = lifecycle_applied(mut state, changes[fail_at], outcome, 102)
+            assert actions[0] is .StopForwarding(7)
+            let remaining = fail_at
+            if after_apply { remaining = remaining + 1 }
+            let cleanup = actions[1]
+            while remaining > 0 {
+                remaining = remaining - 1
+                let change = changes[remaining]
+                let .Restore { attempt: 7, change: next } = cleanup else { assert false; return }
+                assert next == change
+                let restored = lifecycle_restore(mut state, change, true)
+                cleanup = restored[0]
+                if remaining == 0 {
+                    let .Stopped { attempt: 7, reason: .ApplyFailed(failed_change) } = restored[1] else {
+                        assert false
+                        return
+                    }
+                    assert failed_change == changes[fail_at]
+                }
+            }
+            assert cleanup is .EraseSession(7)
+            assert state.status().phase is .Disconnected
+        }
+    }
+}
+
+test "lifecycle_stale_completion_cannot_resurrect_or_leak_an_inflight_change" {
+    let state = Connection.disconnected()
+    lifecycle_begin(mut state, 7, 100, lifecycle_options(15, true))
+    lifecycle_route_setup(mut state, 101)
+    assert transition(mut state, .CtrlC { uid: 1, attempt: 7 }).is_empty()
+    assert transition(mut state, .CtrlC { uid: 4294967297, attempt: 7 })[0] is .StopForwarding(7)
+    assert lifecycle_auth(mut state, 7, 102, 700).is_empty()
+    assert transition(mut state, .Applied { attempt: 6, change: .Dns, now: lifecycle_ns(102), outcome: .Applied }).is_empty()
+    assert lifecycle_applied(mut state, .Dns, .Applied, 102)[0] is .Restore { attempt: 7, change: .Dns }
+    for change in [Change.Dns, .Routes, .Adapter, .Transport, .Protection] {
+        lifecycle_restore(mut state, change, true)
+    }
+    assert lifecycle_auth(mut state, 7, 103, 701).is_empty()
+    assert state.status().phase is .Disconnected
+    assert lifecycle_begin(mut state, 7, 104, lifecycle_options(15, true))[0] is .Refused(.StaleAttempt)
+    assert lifecycle_begin(mut state, 8, 104, lifecycle_options(15, true))[0] is .ResolveEndpoint(8)
+    assert transition(mut state, .EndpointResolved { attempt: 7, now: lifecycle_ns(110), ready: true }).is_empty()
+    assert transition(mut state, .Clock { attempt: 7, now: lifecycle_ns(200) }).is_empty()
+    assert lifecycle_auth(mut state, 7, 111, 702).is_empty()
+    assert state.status().phase is .Starting
+}
+
+test "lifecycle_idle_and_controller_loss_do_not_stop_an_active_tunnel" {
+    let state = Connection.disconnected()
+    lifecycle_begin(mut state, 7, 100, lifecycle_options(15, true))
+    lifecycle_route_setup(mut state, 101)
+    lifecycle_applied(mut state, .Dns, .Unchanged, 102)
+    lifecycle_auth(mut state, 7, 103, 700)
+    assert transition(mut state, .ControllerLost { attempt: 7 }).is_empty()
+    assert transition(mut state, .CtrlC { uid: 4294967297, attempt: 7 }).is_empty()
+    assert transition(mut state, .Clock { attempt: 7, now: lifecycle_ns(1000) }).is_empty()
+    assert state.status().phase is .Active
+    let retry = transition(mut state, .ContactLost { attempt: 7 })
+    assert retry.len() == 1 && retry[0] is .RetryPeer { attempt: 7, refresh_route: false }
+    assert state.status().phase is .Reconnecting
+    assert transition(mut state, .ContactLost { attempt: 7 }).is_empty()
+    assert transition(mut state, .Clock { attempt: 7, now: lifecycle_ns(2000) }).is_empty()
+    let refresh = transition(mut state, .NetworkChanged { attempt: 7 })
+    assert refresh.len() == 1 && refresh[0] is .RetryPeer { attempt: 7, refresh_route: true }
+    transition(mut state, .Traffic { attempt: 7, rx_bytes: 90, tx_bytes: 12 })
+    assert lifecycle_auth(mut state, 7, 2001, 701).is_empty()
+    let status = state.status()
+    assert status.phase is .Active
+    assert status.last_handshake is .Some(701)
+    assert status.rx_bytes == 90 && status.tx_bytes == 12
+}
+
+test "lifecycle_failed_cleanup_preserves_ownership_and_never_releases_protection_early" {
+    let state = Connection.disconnected()
+    assert lifecycle_down(mut state, 1, false, .Some("other"))[0] is .AlreadyDown
+    lifecycle_begin(mut state, 7, 100, lifecycle_options(15, false))
+    assert state.owner() is .Some(4294967297)
+    assert lifecycle_begin(mut state, 8, 100, lifecycle_options(15, true))[0] is .Refused(.Busy)
+    lifecycle_route_setup(mut state, 101)
+    lifecycle_applied(mut state, .Dns, .Applied, 102)
+    lifecycle_auth(mut state, 7, 103, 700)
+    assert lifecycle_down(mut state, 1, false, .None)[0] is .Refused(.Unauthorized)
+    assert lifecycle_down(mut state, 4294967297, false, .Some("other"))[0] is .Refused(.TargetMismatch)
+    let stopping = lifecycle_down(mut state, 4294967297, false, .Some("home"))
+    assert stopping[0] is .StopForwarding(7)
+    assert stopping[1] is .Restore { attempt: 7, change: .Dns }
+    let failed = lifecycle_restore(mut state, .Dns, false)
+    assert failed[0] is .EraseSession(7)
+    assert failed[1] is .CleanupFailed { attempt: 7, change: .Dns, reason: .Requested }
+    assert state.status().phase is .Protected
+    assert state.owner() is .Some(4294967297)
+    assert lifecycle_restore(mut state, .Dns, true).is_empty()
+    assert lifecycle_down(mut state, 1, false, .None)[0] is .Refused(.Unauthorized)
+    assert lifecycle_down(mut state, 1, true, .None)[0] is .Restore { attempt: 7, change: .Dns }
+    assert lifecycle_restore(mut state, .Dns, true)[0] is .Restore { attempt: 7, change: .Routes }
+    assert lifecycle_restore(mut state, .Routes, true)[0] is .Restore { attempt: 7, change: .Adapter }
+    assert lifecycle_restore(mut state, .Adapter, true)[0] is .Restore { attempt: 7, change: .Transport }
+    assert lifecycle_restore(mut state, .Transport, true)[0] is .Restore { attempt: 7, change: .Protection }
+    assert lifecycle_restore(mut state, .Protection, true)[0] is .Stopped { attempt: 7, reason: .Requested }
+    assert state.owner().is_none()
+    assert state.status().phase is .Disconnected
+}
+
+test "lifecycle_controller_loss_aborts_only_attached_startup" {
+    let foreground = Connection.disconnected()
+    lifecycle_begin(mut foreground, 7, 100, lifecycle_options(15, true))
+    let lost = transition(mut foreground, .ControllerLost { attempt: 7 })
+    assert lost[2] is .Stopped { attempt: 7, reason: .ControllerLost }
+
+    let background = Connection.disconnected()
+    lifecycle_begin(mut background, 7, 100, lifecycle_options(15, false))
+    assert transition(mut background, .ControllerLost { attempt: 7 }).is_empty()
+    assert transition(mut background, .CtrlC { uid: 4294967297, attempt: 7 }).is_empty()
+    assert background.status().phase is .Starting
+}
+
+test "lifecycle_terminal_handshake_failure_rolls_back_setup" {
+    let state = Connection.disconnected()
+    lifecycle_begin(mut state, 7, 100, lifecycle_options(15, false))
+    assert lifecycle_auth(mut state, 7, 100, 700).is_empty()
+    lifecycle_route_setup(mut state, 101)
+    assert lifecycle_applied(mut state, .Dns, .Unchanged, 102).is_empty()
+    assert state.status().phase is .Starting
+    let failed = transition(mut state, .HandshakeFailed { attempt: 7 })
+    assert failed[0] is .StopForwarding(7)
+    assert failed[1] is .Restore { attempt: 7, change: .Routes }
+    for change in [Change.Routes, .Adapter, .Transport] { lifecycle_restore(mut state, change, true) }
+    assert lifecycle_restore(mut state, .Protection, true)[1] is .Stopped { attempt: 7, reason: .HandshakeFailed }
+}
