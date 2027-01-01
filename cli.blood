@@ -1,0 +1,199 @@
+namespace veilnet
+
+@derive(Copy)
+pub enum Verbosity { Normal, Verbose, Debug }
+
+pub struct Up {
+    target: str,
+    foreground: bool,
+    timeout: u64,
+    kill_switch: bool,
+    allow_lan: bool,
+    verbosity: Verbosity,
+}
+
+pub fn Up.is_transient(up: Up) -> bool {
+    let target = up.target
+    if target.contains("/") || target.contains("\\") { return true }
+    if target.len() < 2 || target.byte(1) != ':' { return false }
+    let drive = target.byte(0)
+    (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
+}
+
+pub enum Command {
+    Up(Up),
+    Down(Option<str>),
+    Status(bool),
+    List(bool),
+    Import(str),
+    Remove(str),
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Phase { Disconnected, Starting, Active, Reconnecting, Protected }
+
+@derive(std.Json)
+pub struct Status {
+    phase: Phase,
+    profile: Option<str>,
+    engine: Option<str>,
+    last_handshake: Option<u64>,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+pub enum CliExit { Success, Operational, Usage, Authorization, InitialTimeout, SessionConflict }
+
+pub fn CliExit.code(exit: CliExit) -> u8 {
+    match exit {
+        .Success => 0,
+        .Operational => 1,
+        .Usage => 2,
+        .Authorization => 3,
+        .InitialTimeout => 4,
+        .SessionConflict => 5,
+    }
+}
+
+pub enum UsageError { MissingCommand, UnknownCommand, MissingOperand, UnexpectedArgument, ConflictingOptions, BadTimeout }
+
+pub fn write_usage_error(error: UsageError) needs { std.sys.Stdio } {
+    let message = match error {
+        .MissingCommand => "expected up, down, status, list, import, or remove",
+        .UnknownCommand => "unknown command; expected up, down, status, list, import, or remove",
+        .MissingOperand => "expected a profile name or configuration path",
+        .UnexpectedArgument => "unexpected argument",
+        .ConflictingOptions => "options must not be repeated, and --verbose and --debug cannot be combined",
+        .BadTimeout => "--timeout requires a positive number of seconds",
+    }
+    std.sys.Stdio.eprintln("veilnet: $message")
+}
+
+pub fn parse_command(args: [str]) -> Command fails { UsageError } {
+    if args.len() == 0 { fail .MissingCommand }
+    match args[0] {
+        "up" => .Up(cli_parse_up(args)?),
+        "down" => if args.len() == 1 { .Down(.None) } else { .Down(.Some(cli_single_operand(args)?)) },
+        "status" => .Status(cli_json_flag(args)?),
+        "list" => .List(cli_json_flag(args)?),
+        "import" => .Import(cli_single_operand(args)?),
+        "remove" => .Remove(cli_single_operand(args)?),
+        _ => fail .UnknownCommand,
+    }
+}
+
+priv fn cli_operand(args: [str]) -> view str from { args } fails { UsageError } {
+    if args.len() < 2 || args[1].is_empty() || args[1].starts_with("-") { fail .MissingOperand }
+    args[1]
+}
+
+priv fn cli_single_operand(args: [str]) -> str fails { UsageError } {
+    if args.len() > 2 { fail .UnexpectedArgument }
+    (cli_operand(args)?).to_owned()
+}
+
+priv fn cli_json_flag(args: [str]) -> bool fails { UsageError } {
+    if args.len() == 1 { return false }
+    if args.len() == 2 && args[1] == "--json" { return true }
+    fail .UnexpectedArgument
+}
+
+priv fn cli_parse_up(args: [str]) -> Up fails { UsageError } {
+    let target = cli_operand(args)?
+    let foreground = false
+    let kill_switch = false
+    let allow_lan = false
+    let verbosity = Verbosity.Normal
+    let timeout: Option<u64> = .None
+    let at: u64 = 2
+    while at < args.len() {
+        match args[at] {
+            "--foreground" if !foreground => foreground = true,
+            "--kill-switch" if !kill_switch => kill_switch = true,
+            "--allow-lan" if !allow_lan => allow_lan = true,
+            "--verbose" if verbosity is .Normal => verbosity = .Verbose,
+            "--debug" if verbosity is .Normal => verbosity = .Debug,
+            "--timeout" if timeout.is_none() => {
+                at += 1
+                if at == args.len() || args[at].starts_with("+") { fail .BadTimeout }
+                let seconds = try { std.num.parse_u64(args[at])? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail .BadTimeout,
+                }
+                if seconds == 0 { fail .BadTimeout }
+                timeout = .Some(seconds)
+            },
+            "--foreground" | "--kill-switch" | "--allow-lan" | "--verbose" | "--debug" | "--timeout" => fail .ConflictingOptions,
+            _ => fail .UnexpectedArgument,
+        }
+        at += 1
+    }
+    Up { target: target.to_owned(), foreground, timeout: timeout ?? 15, kill_switch, allow_lan, verbosity }
+}
+
+pub fn render_status(status: Status, json: bool) -> str {
+    if json {
+        let writer = std.json.Writer.new()
+        writer.value(status)
+        writer.newline()
+        return writer.finish()
+    }
+    let phase = match status.phase {
+        .Disconnected => "disconnected",
+        .Starting => "starting",
+        .Active => "active",
+        .Reconnecting => "reconnecting",
+        .Protected => "protected",
+    }
+    let text = "Status: $phase\nProfile: "
+    cli_push_display(mut text, status.profile)
+    text.push("\nEngine: ")
+    cli_push_display(mut text, status.engine)
+    text.push("\nLast handshake: ")
+    if status.last_handshake is .Some(seconds) {
+        std.text.push_u64(mut text, seconds)
+        text.push(" (Unix seconds)")
+    } else {
+        text.push("none")
+    }
+    text.push("\nReceived: ")
+    std.text.push_u64(mut text, status.rx_bytes)
+    text.push(" bytes\nSent: ")
+    std.text.push_u64(mut text, status.tx_bytes)
+    text.push(" bytes\n")
+    text
+}
+
+pub fn render_list(names: [str], json: bool) -> str {
+    if json {
+        let writer = std.json.Writer.new()
+        writer.begin_array()
+        for name in names { writer.str(name) }
+        writer.end_array()
+        writer.newline()
+        return writer.finish()
+    }
+    if names.len() == 0 { return "No saved profiles\n" }
+    let text = ""
+    for name in names {
+        cli_push_name(mut text, name)
+        text.push("\n")
+    }
+    text
+}
+
+priv fn cli_push_display(mut text: str, field: Option<str>) {
+    if field is .Some(name) { cli_push_name(mut text, name) } else { text.push("none") }
+}
+
+priv fn cli_push_name(mut text: str, name: str) {
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) {
+            let writer = std.json.Writer.new()
+            writer.str_with(name, .{ escape_del: true, escape_non_ascii: true })
+            text.push(writer.finish())
+            return
+        }
+    }
+    text.push(name)
+}
