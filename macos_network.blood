@@ -1,0 +1,141 @@
+namespace veilnet
+
+// Darwin utun reserves a network-order address family before each IP packet.
+priv fn utun_family(frame: [u8]) -> u8 fails { std.Malformed } {
+    if frame.len() < 5 { fail std.Malformed { at: frame.len() } }
+    match frame[4] >> 4 {
+        4 => 2,
+        6 => 30,
+        _ => fail std.Malformed { at: 4 },
+    }
+}
+
+pub fn utun_payload(frame: [u8]) -> [u8] from { frame } fails { std.Malformed } {
+    let family = utun_family(frame)?
+    if frame[0] != 0 || frame[1] != 0 || frame[2] != 0 || frame[3] != family {
+        fail std.Malformed { at: 0 }
+    }
+    frame[4..frame.len()]
+}
+
+pub fn utun_prepare(mut frame: [u8]) fails { std.Malformed } {
+    let family = utun_family(frame)?
+    frame[0] = 0
+    frame[1] = 0
+    frame[2] = 0
+    frame[3] = family
+}
+
+pub fn open_utun() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    // sys/kern_control.h: CTLIOCGINFO = _IOWR('N', 3, struct ctl_info).
+    let raw = std.os.Libc.socket(32, 2, 2)?
+    let fd = std.os.from_raw(raw)
+    errdefer std.os.close_quiet(move fd)
+    let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    let info = std.os.SockValue { bytes: [0; 128] }
+    let control = "com.apple.net.utun_control"
+    for i in 0..control.len() { info.bytes[4 + i] = control.byte(i) }
+    let _ = std.os.Libc.ioctl(raw, 0xc0644e03, mut info)?
+    // sockaddr_ctl: AF_SYSTEM, AF_SYS_CONTROL, ctl_id, unit 0 (automatic).
+    let address = std.os.SockAddrIn {
+        len: 32, family: 32, port: 2, addr: info.load_u32_le(0), zero: [0; 120],
+    }
+    let _ = std.os.Libc.connect(raw, address, 32)?
+    std.os.fcntl_nonblocking(raw, true)?
+    fd
+}
+
+pub fn utun_name(fd: std.os.Fd) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    let length = std.os.SockLen { len: 16 }
+    // net/if_utun.h: SYSPROTO_CONTROL / UTUN_OPT_IFNAME.
+    let _ = std.os.Libc.getsockopt(fd.borrow().raw_fd(), 2, 2, mut value, mut length)?
+    let n = length.len.to_u64()
+    if n < 6 || n > 16 || value.bytes[n - 1] != 0 { fail std.Malformed { at: 0 } }
+    let name = std.text.from_utf8_slice(value.bytes[0..n - 1])?
+    validate_utun_name(name)?
+    name
+}
+
+priv fn validate_utun_name(name: str) fails { std.Malformed } {
+    if name.len() < 5 || name.len() >= 16 || !name.starts_with("utun") { fail std.Malformed { at: 0 } }
+    for i in 4..name.len() {
+        if name.byte(i) < '0' || name.byte(i) > '9' { fail std.Malformed { at: i } }
+    }
+}
+
+priv fn utun_request(name: str) -> std.os.SockValue fails { std.Malformed } {
+    validate_utun_name(name)?
+    let req = std.os.SockValue { bytes: [0; 128] }
+    for i in 0..name.len() { req.bytes[i] = name.byte(i) }
+    req
+}
+
+priv fn put_sockaddr4(mut buf: [u8], at: u64, ip: u32) {
+    buf[at] = 16
+    buf[at + 1] = 2
+    std.bytes.store_u32_be_slice(mut buf, at + 4, ip)
+}
+
+// A host mask keeps Darwin from installing a connected route beyond AllowedIPs.
+priv fn utun_alias(name: str, ip: u32) -> std.os.SockValue fails { std.Malformed } {
+    let req = utun_request(name)?
+    put_sockaddr4(mut req.bytes, 16, ip)
+    put_sockaddr4(mut req.bytes, 32, ip)
+    put_sockaddr4(mut req.bytes, 48, 0xffffffff)
+    req
+}
+
+pub fn configure_utun_v4(fd: std.os.Fd, ip: u32, mtu: u16) needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let name = utun_name(fd)?
+    let raw = std.os.socket_of(2)?
+    let config = std.os.from_raw(raw)
+    defer std.os.close_quiet(move config)
+    let req = utun_request(name)?
+    std.bytes.store_u32_le_slice(mut req.bytes, 16, mtu.to_u32())
+    let _ = std.os.Libc.ioctl(raw, 0x80206934, mut req)? // SIOCSIFMTU
+    let alias = utun_alias(name, ip)?
+    let _ = std.os.Libc.ioctl(raw, 0x8040691a, mut alias)? // SIOCAIFADDR
+    let _ = std.os.Libc.ioctl(raw, 0xc0206911, mut req)? // SIOCGIFFLAGS
+    req.bytes[16] = req.bytes[16] | 1
+    let _ = std.os.Libc.ioctl(raw, 0x80206910, mut req)? // SIOCSIFFLAGS
+}
+
+// Darwin rt_msghdr (92 bytes), followed by DST, GATEWAY (sockaddr_dl) and NETMASK.
+priv fn utun_route(network: u32, prefix: u8, index: u16) -> [u8; 144] fails { std.Malformed } {
+    if index == 0 || prefix == 0 || prefix > 32 { fail std.Malformed { at: 0 } }
+    let mask = 0xffffffffu32 << (32u32 - prefix.to_u32())
+    if (network & mask) != network { fail std.Malformed { at: 0 } }
+    let route = [0u8; 144]
+    route[0] = 144
+    route[2] = 5
+    route[3] = 1 // RTM_ADD only; never replace a conflicting route
+    std.bytes.store_u16_le_slice(mut route, 4, index)
+    std.bytes.store_u32_le_slice(mut route, 8, if prefix == 32 { 2053 } else { 2049 })
+    std.bytes.store_u32_le_slice(mut route, 12, 7)
+    put_sockaddr4(mut route, 92, network)
+    route[108] = 20
+    route[109] = 18
+    std.bytes.store_u16_le_slice(mut route, 110, index)
+    put_sockaddr4(mut route, 128, mask)
+    route
+}
+
+extern service DarwinInterface {
+    fn index(@ptr name: [u8]) -> u32 = "if_nametoindex";
+}
+
+pub fn add_utun_route(fd: std.os.Fd, network: u32, prefix: u8) needs { std.os.Libc, DarwinInterface } fails { std.os.Errno, std.Malformed } {
+    let name = utun_name(fd)?
+    let req = utun_request(name)?
+    let index = DarwinInterface.index(req.bytes)
+    if index == 0 || index > 65535 { fail std.Malformed { at: 0 } }
+    let route = utun_route(network, prefix, index.to_u16())?
+    // PF_ROUTE/SOCK_RAW. The kernel drops these interface routes on utun detach.
+    let raw = std.os.Libc.socket(17, 3, 0)?
+    let socket = std.os.from_raw(raw)
+    defer std.os.close_quiet(move socket)
+    let written = std.os.Libc.write(raw, route)?
+    if written != 144 { fail std.os.Errno { code: std.os.EIO } }
+}

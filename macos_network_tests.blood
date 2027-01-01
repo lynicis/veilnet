@@ -1,0 +1,47 @@
+namespace veilnet
+
+test "utun_ipv4_and_ipv6_framing" {
+    let packet = [0u8; 44]
+    packet[4] = 0x45
+    utun_prepare(mut packet)?
+    assert packet[3] == 2
+    assert utun_payload(packet)?[0] == 0x45
+    packet[4] = 0x60
+    assert (try utun_payload(packet)).is_err()
+    utun_prepare(mut packet)?
+    assert packet[3] == 30
+    assert utun_payload(packet)?.len() == 40
+    packet[0] = 1
+    assert (try utun_payload(packet)).is_err()
+}
+
+test "utun_point_to_point_address" {
+    let req = utun_alias("utun17", 0x0a000002)?
+    assert req.bytes[6] == 0
+    assert req.bytes[16] == 16 && req.bytes[17] == 2
+    assert std.bytes.load_u32_be(req.bytes, 20) == 0x0a000002
+    assert std.bytes.load_u32_be(req.bytes, 36) == 0x0a000002
+    assert std.bytes.load_u32_be(req.bytes, 52) == 0xffffffff
+    assert (try utun_alias("en0", 1)).is_err()
+    assert (try utun_alias("utun0\n", 1)).is_err()
+}
+
+test "utun_split_route_encoding" {
+    let route = utun_route(0x0a020000, 16, 23)?
+    assert route[0] == 144 && route[2] == 5 && route[3] == 1
+    assert std.bytes.load_u32_be(route, 96) == 0x0a020000
+    assert route[109] == 18 && route[110] == 23
+    assert std.bytes.load_u32_be(route, 132) == 0xffff0000
+    assert (try utun_route(0, 0, 1)).is_err()
+    assert (try utun_route(1, 33, 1)).is_err()
+    assert (try utun_route(1, 32, 0)).is_err()
+    assert (try utun_route(1, 24, 1)).is_err()
+}
+
+test "utun_malformed_header" {
+    let invalid = [0u8; 5]
+    for n in 0..=5 {
+        assert (try utun_payload(invalid[0..n])).is_err()
+        assert (try utun_prepare(mut invalid[0..n])).is_err()
+    }
+}
