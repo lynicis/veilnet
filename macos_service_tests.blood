@@ -1,0 +1,66 @@
+namespace veilnet
+
+test "ipc_request_binds_identity_and_revalidates_profile" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (client, service) = std.os.unix_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move service)
+        let request = encode_request(.Up { profile: "office", timeout: 20, allow_lan: false, kill_switch: false })?
+        std.os.write_all(client, request)?
+        send_frame(client, "[Interface]\nPostUp = bad\n")?
+        let (caller, decoded) = receive_request(service)?
+        assert caller.uid == std.os.unix_peer(service)?.uid()
+        assert decoded is .Up { profile, timeout, .. } && profile == "office" && timeout == 20
+        let rejected = try {
+            let profile = receive_configuration(service)?
+            Profile.release(move profile)
+            false
+        } catch {
+            ConfigError { reason: .UnsupportedField, .. } => true,
+            _ => false,
+        }
+        assert rejected
+    }
+}
+
+test "ipc_frame_boundaries" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (client, service) = std.os.unix_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move service)
+        send_frame(client, [7, 8, 9])?
+        send_frame(client, [42])?
+        let storage = [0u8; 4]
+        assert receive_frame(service, mut storage)? == 3
+        assert storage[0] == 7 && storage[2] == 9
+        assert receive_frame(service, mut storage)? == 1
+        assert storage[0] == 42
+        assert std.os.unix_peer(client)?.uid() == std.os.unix_peer(service)?.uid()
+    }
+}
+
+test "ipc_excessive_length_rejected_before_payload" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (client, service) = std.os.unix_pair()?
+        defer std.os.close_quiet(move service)
+        defer std.os.close_quiet(move client)
+        std.os.write_all(client, [255, 255, 255, 255])?
+        let storage = [0u8; 16]
+        let result = try receive_frame(service, mut storage)
+        assert result is .Err(e) && e.code == std.os.EINVAL
+    }
+}
+
+test "ipc_reject_truncated_frame" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (client, service) = std.os.unix_pair()?
+        defer std.os.close_quiet(move service)
+        {
+            defer std.os.close_quiet(move client)
+            std.os.write_all(client, [3, 0, 0, 0, 7])?
+        }
+        let storage = [0u8; 16]
+        let result = try receive_frame(service, mut storage)
+        assert result is .Err(e) && e.code == std.os.EPIPE
+    }
+}

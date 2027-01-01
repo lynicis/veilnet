@@ -1,0 +1,24 @@
+namespace veilnet
+
+test "runtime_rejects_invalid_profile_before_connection" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("broken.conf", "[Interface]\nPrivateKey = never-print-this\n")?
+        let bytes = read_configuration("broken.conf")?
+        defer bytes.zeroize()
+        match try parse_profile(bytes) {
+            .Ok(profile) => {
+                Profile.release(move profile)
+                assert false
+            },
+            .Err(error) => assert error.line == 2,
+        }
+    }
+}
+
+test "runtime_limits_configuration_before_parsing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("large.conf", Vec.filled<u8>(1048577, 32))?
+        assert (try read_configuration("large.conf")).is_err()
+        assert (try read_configuration("absent.conf")).is_err()
+    }
+}

@@ -1,0 +1,22 @@
+namespace veilnet
+
+priv const CONFIG_LIMIT: u64 = 1048576
+
+// Read a regular file once, as the invoking user. Never give the service a path.
+priv fn read_configuration(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if !(stat.kind is .File) || stat.len > CONFIG_LIMIT {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    let data = std.bytes.Bytes.with_capacity(stat.len + 1)
+    errdefer data.zeroize()
+    loop {
+        let room = stat.len + 1 - data.len()
+        if std.sys.Fs.read_some_max(file, mut data, room)? == 0 { break }
+        if data.len() > stat.len { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    }
+    if data.len() != stat.len { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+    data
+}

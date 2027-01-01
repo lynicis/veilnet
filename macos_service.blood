@@ -1,0 +1,89 @@
+namespace veilnet
+
+priv const CONTROL_PATH: str = "/var/run/veilnet.sock"
+
+extern service Launchd {
+    fn activate(name: std.ffi.CStr, @ptr mut list: [u64], @ptr mut count: [u64]) -> i32 = "launch_activate_socket";
+    fn release(list: std.ffi.MutPtr<i32>) = "free";
+    fn uid() -> u32 = "geteuid";
+}
+
+// The launch daemon owns exactly one listener. Never bind a user-selected path.
+priv fn launch_listener() -> std.os.Fd needs { Launchd, std.Unsafe, std.os.Libc } fails { std.os.Errno } {
+    if Launchd.uid() != 0 { fail std.os.Errno { code: std.os.EPERM } }
+    let list = [0u64; 1]
+    let count = [0u64; 1]
+    let rc = Launchd.activate(c"Control", mut list, mut count)
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    let fds = std.ffi.MutPtr.from_raw<i32>(list[0])
+    if fds.is_null() { fail std.os.Errno { code: std.os.EINVAL } }
+    defer Launchd.release(fds)
+    if count[0] != 1 {
+        for i in 0..count[0] { std.os.close_quiet(std.os.from_raw(fds.read_at(i))) }
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    std.os.from_raw(fds.read())
+}
+
+// Never send a configuration before authenticating the other end of the socket.
+priv fn connect_service() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_connect(CONTROL_PATH)?
+    errdefer std.os.close_quiet(move fd)
+    if std.os.unix_peer(fd)?.uid() != 0 { fail std.os.Errno { code: std.os.EACCES } }
+    fd
+}
+
+priv fn send_frame(fd: std.os.Fd, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if data.len() == 0 || data.len() > CONFIG_LIMIT { fail std.os.Errno { code: std.os.EINVAL } }
+    let header = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut header, 0, data.len().to_u32())
+    std.os.write_all(fd, header)?
+    std.os.write_all(fd, data)?
+}
+
+priv fn receive_exact(fd: std.os.Fd, mut dest: [u8]) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let pos: u64 = 0
+    let end = dest.len()
+    let start = std.sys.Clock.now()
+    let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    while pos < end {
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        if elapsed >= 2000 || std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 2000 - elapsed.to_i32())? == 0 {
+            fail std.os.Errno { code: std.os.ETIMEDOUT }
+        }
+        let n = fd.read(mut dest[pos..end])?
+        if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+        pos += n
+    }
+}
+
+priv fn receive_frame(fd: std.os.Fd, mut dest: [u8]) -> u64 needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let header = [0u8; 4]
+    receive_exact(fd, mut header)?
+    let n = std.bytes.load_u32_le(header, 0).to_u64()
+    if n == 0 || n > dest.len() || n > CONFIG_LIMIT { fail std.os.Errno { code: std.os.EINVAL } }
+    receive_exact(fd, mut dest[0..n])?
+    n
+}
+
+priv fn receive_request(fd: std.os.Fd) -> (Identity, Request) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, ControlError } {
+    let uid = std.os.unix_peer(fd)?.uid()
+    let caller = Identity.from_peer_credentials(uid, uid == 0)
+    let frame = [0u8; 76]
+    receive_exact(fd, mut frame[0..3])?
+    let end = frame[2].to_u64() + 3
+    if end > frame.len() { fail ControlError.FrameTooLarge }
+    receive_exact(fd, mut frame[3..end])?
+    (caller, decode_request(frame[0..end])?)
+}
+
+priv fn receive_configuration(fd: std.os.Fd) -> Profile needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, ConfigError } {
+    let header = [0u8; 4]
+    receive_exact(fd, mut header)?
+    let n = std.bytes.load_u32_le(header, 0).to_u64()
+    if n == 0 || n > CONFIG_LIMIT { fail std.os.Errno { code: std.os.EINVAL } }
+    let payload = Vec.filled<u8>(n, 0)
+    defer std.mem.volatile_zero(mut payload[0..n])
+    receive_exact(fd, mut payload[0..n])?
+    parse_profile(payload)?
+}

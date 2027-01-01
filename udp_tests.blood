@@ -1,0 +1,27 @@
+namespace veilnet
+
+test "runtime_udp_receives_individual_packets" {
+    provide { std.sys.Host } {
+        let source = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move source)
+        let sink = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sink)
+        let dst = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sink)?)
+        send_datagram(source, dst, [1, 2, 3, 4])?
+        send_datagram(source, dst, [7])?
+        let buffer = std.bytes.Bytes.new()
+        let sender = receive_datagram(sink, mut buffer)?
+        assert sender.port() == std.sys.Net.local_port(source)?
+        assert buffer.len() == 4
+        let _ = receive_datagram(sink, mut buffer)?
+        assert buffer.len() == 1 && buffer.view_of()[0] == 7
+    }
+}
+
+test "runtime_retry_deadline_uses_elapsed_time" {
+    assert retry_wait_ns(0, 0, 15, 5000000000) == 5000000000
+    assert retry_wait_ns(0, 14999999999, 15, 18000000000) == 1
+    assert retry_wait_ns(0, 15000000000, 15, 18000000000) == 0
+    assert retry_wait_ns(0, 1000, std.u64.MAX, 4000) == 3000
+    assert retry_wait_ns(500, 800, 15, 700) == 0
+}

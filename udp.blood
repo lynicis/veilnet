@@ -1,0 +1,25 @@
+namespace veilnet
+
+priv const SECOND_NS: u64 = 1000000000
+
+priv fn retry_wait_ns(start: u64, now: u64, timeout: u64, retry_at: u64) -> u64 {
+    if now >= retry_at { return 0 }
+    let elapsed = now - start
+    let seconds = elapsed / SECOND_NS
+    if seconds >= timeout { return 0 }
+    let left = timeout - seconds
+    let wait = retry_at - now
+    if left > std.u64.MAX / SECOND_NS { return wait }
+    std.num.min(wait, left * SECOND_NS - (elapsed % SECOND_NS))
+}
+
+priv fn send_datagram(fd: std.os.Fd, destination: std.sys.SocketAddr, frame: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if std.sys.Net.send_to(fd, destination, frame)? != frame.len() {
+        fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "" }
+    }
+}
+
+priv fn receive_datagram(fd: std.os.Fd, mut packet: std.bytes.Bytes) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    packet.clear()
+    std.sys.Net.recv_from(fd, mut packet, 65535)?.addr
+}
