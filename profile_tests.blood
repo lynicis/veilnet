@@ -1,0 +1,154 @@
+namespace veilnet
+
+priv const PROFILE_TEST_INTERFACE: str = "[Interface]\nPrivateKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nAddress = 10.0.0.9/24\n"
+priv const PROFILE_TEST_PEER: str = "[Peer]\nPublicKey = ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\nEndpoint = 192.0.2.10:51820\nAllowedIPs = 10.0.0.9/24\n"
+
+priv fn profile_test_error(text: [u8], line: u64, field: Option<ConfigField>, reason: ConfigReason) needs { std.test.Asserts } {
+    try {
+        let profile = parse_profile(text)?
+        Profile.release(move profile)
+        std.test.fail_msg("accepted an invalid profile")
+    } catch {
+        error => { assert error == (ConfigError { line, field, reason }) }
+    }
+}
+
+priv fn profile_test_peer_setting(setting: str) -> str {
+    let text = PROFILE_TEST_INTERFACE.clone()
+    text.push("[Peer]\nPublicKey = ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\nAllowedIPs = 10.0.0.9/24\n")
+    text.push(setting)
+    text
+}
+
+test "profile_lists" {
+    let profile = parse_profile("# test only\r\n[Interface]\r\n PrivateKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\r\nAddress = 10.0.0.9/24, 2001:db8::7/64\r\nAddress = 198.51.100.3 # host address\r\nDNS = 10.0.0.53, 2001:db8::53\r\nDNS = 198.51.100.53\r\nMTU = 1420\r\nListenPort = 0\r\n[Peer]\r\nPublicKey = ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\r\nPresharedKey = QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\r\nEndpoint = [2001:db8::1]:65535\r\nAllowedIPs = 192.0.2.129/25, 2001:db8:ab:cd:ef12::5/72\r\nAllowedIPs = 203.0.113.9/0\r\nPersistentKeepalive = 65535")?
+    defer Profile.release(move profile)
+    assert profile.addresses.len() == 3
+    assert profile.addresses[0].ip == std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: 0x0a000009 })
+    assert profile.addresses[0].length == 24
+    assert profile.addresses[1].ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x20010db800000000, lo: 7 })
+    assert profile.addresses[1].length == 64
+    assert profile.addresses[2].length == 32
+    assert profile.dns.len() == 3
+    assert profile.dns[1] == std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x20010db800000000, lo: 0x53 })
+    assert profile.mtu == Option.Some(1420u16)
+    assert profile.listen_port == Option.Some(0u16)
+    assert profile.peer.allowed_ips.len() == 3
+    assert profile.peer.allowed_ips[0].ip == std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: 0xc0000280 })
+    assert profile.peer.allowed_ips[0].length == 25
+    assert profile.peer.allowed_ips[1].ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x20010db800ab00cd, lo: 0xef00000000000000 })
+    assert profile.peer.allowed_ips[1].length == 72
+    assert profile.peer.allowed_ips[2].ip == std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: 0 })
+    assert profile.peer.allowed_ips[2].length == 0
+    if profile.peer.endpoint is .Literal(addr) {
+        assert addr.ip() == std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x20010db800000000, lo: 1 })
+        assert addr.port() == 65535
+    } else { std.test.fail_msg("IPv6 literal was not parsed") }
+    assert profile.peer.keepalive == Option.Some(65535u16)
+    assert profile.private_key()[31] == 31
+    assert profile.peer.public_key[31] == 63
+    profile.peer.with_preshared_key() { psk =>
+        if psk is .Some(key) {
+            assert key.len() == 32
+            assert key[31] == 95
+        } else { std.test.fail_msg("lost the preshared key") }
+    }
+}
+
+test "profile_invalid" {
+    profile_test_error("[Interface]\nPrivateKey = SECRET_SENTINEL_DO_NOT_DISCLOSE\n", 2, .Some(.PrivateKey), .InvalidKey)
+    profile_test_error("[Interface]\nPrivateKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg==\n", 2, .Some(.PrivateKey), .InvalidKey)
+    profile_test_error("[Interface]\nPrivateKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n", 2, .Some(.PrivateKey), .InvalidKey)
+    profile_test_error("[Interface]\nPrivateKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=\n", 2, .Some(.PrivateKey), .InvalidKey)
+    profile_test_error("[Interface]\nPrivateKey SECRET_SENTINEL_DO_NOT_DISCLOSE\n", 2, .None, .InvalidLine)
+    profile_test_error("[Interface]\nSECRET_SENTINEL_DO_NOT_DISCLOSE = secret\n", 2, .None, .UnknownField)
+    profile_test_error("[SECRET_SENTINEL_DO_NOT_DISCLOSE]\n", 1, .None, .UnknownSection)
+    profile_test_error(PROFILE_TEST_PEER, 5, .None, .MissingInterface)
+    profile_test_error("[Interface]\nAddress = 10.0.0.9/24\n", 3, .Some(.PrivateKey), .MissingField)
+    profile_test_error("[Interface]\nPrivateKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n", 3, .Some(.Address), .MissingField)
+    profile_test_error(PROFILE_TEST_INTERFACE, 4, .None, .MissingPeer)
+    profile_test_error("[Interface]\nPrivateKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\nPrivateKey = SECRET_SENTINEL_DO_NOT_DISCLOSE\n", 3, .Some(.PrivateKey), .DuplicateField)
+    profile_test_error("[Interface]\nPublicKey = SECRET_SENTINEL_DO_NOT_DISCLOSE\n", 2, .Some(.PublicKey), .WrongSection)
+    profile_test_error("[Interface]\nListenPort = 0\nListenPort = 1\n", 3, .Some(.ListenPort), .DuplicateField)
+    profile_test_error("[Interface]\n[Interface]\n", 2, .None, .DuplicateSection)
+    profile_test_error("[Peer]\nPresharedKey = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg==\n", 2, .Some(.PresharedKey), .InvalidKey)
+    let both = PROFILE_TEST_INTERFACE.clone()
+    both.push(PROFILE_TEST_PEER)
+    both.push("[Peer]\n")
+    profile_test_error(both, 8, .None, .DuplicateSection)
+    let missing_endpoint = profile_test_peer_setting("")
+    profile_test_error(missing_endpoint, 7, .Some(.Endpoint), .MissingField)
+    let missing_routes = PROFILE_TEST_INTERFACE.clone()
+    missing_routes.push("[Peer]\nPublicKey = ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\nEndpoint = host:51820\n")
+    profile_test_error(missing_routes, 7, .Some(.AllowedIPs), .MissingField)
+    let missing_peer_key = PROFILE_TEST_INTERFACE.clone()
+    missing_peer_key.push("[Peer]\nEndpoint = host:51820\nAllowedIPs = ::/0\n")
+    profile_test_error(missing_peer_key, 7, .Some(.PublicKey), .MissingField)
+}
+
+test "profile_rejects_unsupported_fields" {
+    profile_test_error("[Interface]\nPreUp = SECRET_SENTINEL_DO_NOT_DISCLOSE\n", 2, .Some(.PreUp), .UnsupportedField)
+    profile_test_error("[Interface]\nPostUp = SECRET_SENTINEL_DO_NOT_DISCLOSE\n", 2, .Some(.PostUp), .UnsupportedField)
+    profile_test_error("[Interface]\nPreDown = SECRET_SENTINEL_DO_NOT_DISCLOSE\n", 2, .Some(.PreDown), .UnsupportedField)
+    profile_test_error("[Interface]\nPostDown = SECRET_SENTINEL_DO_NOT_DISCLOSE\n", 2, .Some(.PostDown), .UnsupportedField)
+    profile_test_error("[Interface]\nSaveConfig = true\n", 2, .Some(.SaveConfig), .UnsupportedField)
+    profile_test_error("[Interface]\nTable = off\n", 2, .Some(.Table), .UnsupportedField)
+}
+
+test "profile_rejects_invalid_network_values" {
+    let invalid_endpoints: [str; 11] = [
+        "Endpoint = example.test", "Endpoint = example.test:0", "Endpoint = example.test:65536",
+        "Endpoint = 192.0.2.15:0", "Endpoint = [2001:db8::1]:0", "Endpoint = 2001:db8::1:42",
+        "Endpoint = 999.0.2.10:42", "Endpoint = bad-.example:42", "Endpoint = bad..example:42",
+        "Endpoint = _bad.example:42", "Endpoint = 01.2.3.4:42",
+    ]
+    for setting in invalid_endpoints {
+        profile_test_error(profile_test_peer_setting(setting), 7, .Some(.Endpoint), .InvalidValue)
+    }
+    profile_test_error("[Interface]\nAddress = 10.0.0.9/33\n", 2, .Some(.Address), .InvalidValue)
+    profile_test_error("[Interface]\nAddress = 2001:db8::1/129\n", 2, .Some(.Address), .InvalidValue)
+    profile_test_error("[Interface]\nAddress = 10.0.0.9/24,\n", 2, .Some(.Address), .InvalidValue)
+    profile_test_error("[Peer]\nAllowedIPs = 10.0.0.9/24, ,192.0.2.1\n", 2, .Some(.AllowedIPs), .InvalidValue)
+    profile_test_error("[Interface]\nDNS = example.test\n", 2, .Some(.DNS), .InvalidValue)
+    profile_test_error("[Interface]\nMTU = 67\n", 2, .Some(.MTU), .InvalidValue)
+    profile_test_error("[Interface]\nListenPort = 65536\n", 2, .Some(.ListenPort), .InvalidValue)
+    profile_test_error("[Peer]\nPersistentKeepalive = 65536\n", 2, .Some(.PersistentKeepalive), .InvalidValue)
+}
+
+test "profile_direct_file" {
+    provide { std.sys.MemFs } {
+        let fixture = profile_test_peer_setting("Endpoint = VPN.example.test.:51820\nPersistentKeepalive = off\n")
+        let encoded = std.bytes.of_str(fixture)
+        defer std.Vec.zeroize(mut encoded)
+        std.sys.Fs.write("/direct.conf", encoded)?
+        let text = std.sys.Fs.read("/direct.conf")?
+        defer std.Vec.zeroize(mut text)
+        let profile = parse_profile(text)?
+        defer Profile.release(move profile)
+        if profile.peer.endpoint is .Hostname { host, port } {
+            assert host == "VPN.example.test."
+            assert port == 51820
+        } else { std.test.fail_msg("hostname not retained for later resolution") }
+        assert profile.peer.keepalive == Option.Some(0u16)
+    }
+}
+
+test "profile_literal_and_ipv6_prefix_edges" {
+    let text = PROFILE_TEST_INTERFACE.clone()
+    text.push(PROFILE_TEST_PEER)
+    text.push("AllowedIPs = 2001:db8:ffff::1/32, ff00::9/0, 2001:db8::9/64, 2001:db8::9, 192.0.2.40/32\n")
+    let profile = parse_profile(text)?
+    defer Profile.release(move profile)
+    if profile.peer.endpoint is .Literal(addr) {
+        assert addr.ip() == std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: 0xc000020a })
+        assert addr.port() == 51820
+    } else { std.test.fail_msg("IPv4 literal was not parsed") }
+    assert profile.peer.allowed_ips[1].ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x20010db800000000, lo: 0 })
+    assert profile.peer.allowed_ips[2].ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0, lo: 0 })
+    assert profile.peer.allowed_ips[3].ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x20010db800000000, lo: 0 })
+    assert profile.peer.allowed_ips[4].ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x20010db800000000, lo: 9 })
+    assert profile.peer.allowed_ips[4].length == 128
+    assert profile.peer.allowed_ips[5].ip == std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: 0xc0000228 })
+    assert profile.peer.keepalive is .None
+    assert profile.peer.with_preshared_key() { psk => psk is .None }
+}

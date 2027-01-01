@@ -1,0 +1,317 @@
+namespace veilnet
+
+@derive(Copy, Eq, Show)
+pub enum ConfigField {
+    PrivateKey, Address, DNS, MTU, ListenPort,
+    PublicKey, Endpoint, AllowedIPs, PresharedKey, PersistentKeepalive,
+    Table, SaveConfig, PreUp, PostUp, PreDown, PostDown,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigReason {
+    InvalidLine, UnknownSection, DuplicateSection, MissingInterface, MissingPeer,
+    UnknownField, UnsupportedField, WrongSection, DuplicateField, MissingField,
+    InvalidKey, InvalidValue,
+}
+
+/// Deliberately contains no input text, including unrecognized field names.
+@derive(Copy, Eq, Show)
+pub struct ConfigError {
+    line: u64,
+    field: Option<ConfigField>,
+    reason: ConfigReason,
+}
+
+/// CIDR address. Interface addresses retain host bits; AllowedIPs are network addresses.
+@derive(Copy, Eq, Show)
+pub struct Prefix {
+    ip: std.sys.IpAddr,
+    length: u8,
+}
+
+pub enum Endpoint {
+    Literal(std.sys.SocketAddr),
+    Hostname { host: str, port: u16 },
+}
+
+pub linear struct Peer {
+    public_key: [u8; 32],
+    priv psk: Option<std.crypto.Secret<[u8; 32]>>,
+    endpoint: Endpoint,
+    allowed_ips: Vec<Prefix>,
+    keepalive: Option<u16>,
+}
+
+pub linear struct Profile {
+    addresses: Vec<Prefix>,
+    dns: Vec<std.sys.IpAddr>,
+    mtu: Option<u16>,
+    listen_port: Option<u16>,
+    priv key: std.crypto.Secret<[u8; 32]>,
+    peer: Peer,
+}
+
+pub fn Profile.private_key(profile: Profile) -> [u8] from { profile } {
+    profile.key.expose_bytes()
+}
+
+pub fn Peer.with_preshared_key<R>(peer: Peer, use_key: |Option<[u8]>| -> R from { use_key }) -> R {
+    if peer.psk is .Some(key) { use_key(.Some(key.expose_bytes())) } else { use_key(.None) }
+}
+
+pub fn Profile.release(move profile: Profile) {
+    let Profile { key, peer, .. } = move profile
+    let Peer { psk, .. } = move peer
+    key.wipe()
+    if move psk is .Some(secret) { secret.wipe() }
+}
+
+@derive(Copy, Eq)
+priv enum ProfileSection { Outside, Interface, Peer }
+
+priv const PROFILE_FIELDS: [(str, ConfigField); 16] = [
+    ("PrivateKey", .PrivateKey), ("Address", .Address), ("DNS", .DNS),
+    ("MTU", .MTU), ("ListenPort", .ListenPort), ("PublicKey", .PublicKey),
+    ("Endpoint", .Endpoint), ("AllowedIPs", .AllowedIPs), ("PresharedKey", .PresharedKey),
+    ("PersistentKeepalive", .PersistentKeepalive), ("Table", .Table), ("SaveConfig", .SaveConfig),
+    ("PreUp", .PreUp), ("PostUp", .PostUp), ("PreDown", .PreDown), ("PostDown", .PostDown),
+]
+
+/// Parses a direct WireGuard profile without host services. The caller owns and wipes `text`.
+pub fn parse_profile(text: [u8]) -> Profile fails { ConfigError } {
+    let section: ProfileSection = .Outside
+    let interface_seen = false
+    let peer_seen = false
+    let addresses = Vec.new<Prefix>()
+    let dns = Vec.new<std.sys.IpAddr>()
+    let mtu: Option<u16> = .None
+    let listen_port: Option<u16> = .None
+    let key = [0u8; 32]
+    errdefer std.mem.volatile_zero(mut key)
+    let key_seen = false
+    let public_key: Option<[u8; 32]> = .None
+    let psk = [0u8; 32]
+    errdefer std.mem.volatile_zero(mut psk)
+    let psk_seen = false
+    let endpoint: Option<Endpoint> = .None
+    let allowed_ips = Vec.new<Prefix>()
+    let keepalive: Option<u16> = .None
+
+    let at = 0u64
+    let line = 0u64
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        line = line + 1
+        let comment = std.bytes.find_byte(text, start, end, '#')
+        let entry = profile_trim(text[start..comment])
+        if entry.len() == 0 { continue }
+        if entry[0] == '[' {
+            if std.bytes.eq_ignore_ascii_case(entry, 0, entry.len(), "[Interface]") {
+                if interface_seen { fail ConfigError { line, field: .None, reason: .DuplicateSection } }
+                interface_seen = true
+                section = .Interface
+            } else if std.bytes.eq_ignore_ascii_case(entry, 0, entry.len(), "[Peer]") {
+                if peer_seen { fail ConfigError { line, field: .None, reason: .DuplicateSection } }
+                peer_seen = true
+                section = .Peer
+            } else { fail ConfigError { line, field: .None, reason: .UnknownSection } }
+            continue
+        }
+        let eq = std.bytes.find_byte(entry, 0, entry.len(), '=')
+        if eq == entry.len() { fail ConfigError { line, field: .None, reason: .InvalidLine } }
+        let name = profile_trim(entry[..eq])
+        let .Some(field) = profile_field(name) else {
+            fail ConfigError { line, field: .None, reason: .UnknownField }
+        }
+        let owner: ProfileSection = match field {
+            .PrivateKey | .Address | .DNS | .MTU | .ListenPort => .Interface,
+            .PublicKey | .Endpoint | .AllowedIPs | .PresharedKey | .PersistentKeepalive => .Peer,
+            _ => { fail ConfigError { line, field: .Some(field), reason: .UnsupportedField } },
+        }
+        if owner != section { fail ConfigError { line, field: .Some(field), reason: .WrongSection } }
+
+        let value = profile_trim(entry[eq + 1..])
+        let invalid = ConfigError { line, field: .Some(field), reason: .InvalidValue }
+        let duplicate = ConfigError { line, field: .Some(field), reason: .DuplicateField }
+        match field {
+            .PrivateKey => {
+                if key_seen { fail duplicate }
+                profile_decode_key(value, mut key, line, field)?
+                key_seen = true
+            },
+            .PublicKey => {
+                if public_key is .Some(_) { fail duplicate }
+                let decoded = [0u8; 32]
+                profile_decode_key(value, mut decoded, line, field)?
+                public_key = .Some(decoded)
+            },
+            .PresharedKey => {
+                if psk_seen { fail duplicate }
+                profile_decode_key(value, mut psk, line, field)?
+                psk_seen = true
+            },
+            .Address | .AllowedIPs | .DNS => {
+                let from = 0u64
+                while true {
+                    let to = std.bytes.find_byte(value, from, value.len(), ',')
+                    let item = profile_trim(value[from..to])
+                    if field == .DNS {
+                        dns.push(profile_ip(item, invalid)?)
+                    } else {
+                        let prefix = profile_prefix(item, invalid)?
+                        if field == .Address { addresses.push(prefix) }
+                        else { allowed_ips.push(profile_network(prefix)) }
+                    }
+                    if to == value.len() { break }
+                    from = to + 1
+                }
+            },
+            .MTU => {
+                if mtu is .Some(_) { fail duplicate }
+                let number = profile_number(value, invalid)?
+                if number < 68 { fail invalid }
+                mtu = .Some(number)
+            },
+            .ListenPort => {
+                if listen_port is .Some(_) { fail duplicate }
+                listen_port = .Some(profile_number(value, invalid)?)
+            },
+            .Endpoint => {
+                if endpoint is .Some(_) { fail duplicate }
+                endpoint = .Some(profile_endpoint(value, invalid)?)
+            },
+            .PersistentKeepalive => {
+                if keepalive is .Some(_) { fail duplicate }
+                keepalive = .Some(if std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "off") { 0 }
+                                  else { profile_number(value, invalid)? })
+            },
+            _ => { fail ConfigError { line, field: .Some(field), reason: .UnsupportedField } },
+        }
+    }
+    let eof = line + 1
+    if !interface_seen { fail ConfigError { line: eof, field: .None, reason: .MissingInterface } }
+    if !key_seen { fail profile_missing(eof, .PrivateKey) }
+    if addresses.len() == 0 { fail profile_missing(eof, .Address) }
+    if !peer_seen { fail ConfigError { line: eof, field: .None, reason: .MissingPeer } }
+    let .Some(public_key) = public_key else { fail profile_missing(eof, .PublicKey) }
+    let .Some(endpoint) = move endpoint else { fail profile_missing(eof, .Endpoint) }
+    if allowed_ips.len() == 0 { fail profile_missing(eof, .AllowedIPs) }
+    Profile {
+        addresses, dns, mtu, listen_port,
+        key: std.crypto.Secret.from_mut(mut key),
+        peer: Peer {
+            public_key, endpoint, allowed_ips, keepalive,
+            psk: if psk_seen { .Some(std.crypto.Secret.from_mut(mut psk)) } else { .None },
+        },
+    }
+}
+
+priv fn profile_missing(line: u64, field: ConfigField) -> ConfigError {
+    ConfigError { line, field: .Some(field), reason: .MissingField }
+}
+
+priv fn profile_trim(bytes: [u8]) -> [u8] from { bytes } {
+    let start = 0u64
+    let end = bytes.len()
+    while start < end && (bytes[start] == ' ' || bytes[start] == '\t') { start = start + 1 }
+    while end > start && (bytes[end - 1] == ' ' || bytes[end - 1] == '\t') { end = end - 1 }
+    bytes[start..end]
+}
+
+priv fn profile_field(name: [u8]) -> Option<ConfigField> {
+    for pair in PROFILE_FIELDS {
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), pair.0) { return .Some(pair.1) }
+    }
+    .None
+}
+
+priv fn profile_decode_key(encoded: [u8], mut out: [u8; 32], line: u64, field: ConfigField) fails { ConfigError } {
+    let invalid = ConfigError { line, field: .Some(field), reason: .InvalidKey }
+    let written = try { std.enc.base64_decode_into(encoded, .Standard, mut out)? } catch {
+        std.Malformed { .. } => { fail invalid },
+    }
+    if written != 32 { fail invalid }
+}
+
+priv fn profile_number(value: [u8], invalid: ConfigError) -> u16 fails { ConfigError } {
+    if value.len() == 0 { fail invalid }
+    let n = 0u32
+    for byte in value {
+        if byte < '0' || byte > '9' { fail invalid }
+        n = n * 10 + (byte - '0').to_u32()
+        if n > 65535 { fail invalid }
+    }
+    n.to_u16()
+}
+
+priv fn profile_ip(value: [u8], invalid: ConfigError) -> std.sys.IpAddr fails { ConfigError } {
+    try { std.sys.IpAddr.parse_bytes(value)? } catch { std.Malformed { .. } => { fail invalid } }
+}
+
+priv fn profile_prefix(value: [u8], invalid: ConfigError) -> Prefix fails { ConfigError } {
+    let slash = std.bytes.find_byte(value, 0, value.len(), '/')
+    let ip = profile_ip(value[..slash], invalid)?
+    let width: u16 = if ip is .V4(_) { 32 } else { 128 }
+    let length = if slash == value.len() { width } else { profile_number(value[slash + 1..], invalid)? }
+    if length > width { fail invalid }
+    Prefix { ip, length: length.to_u8() }
+}
+
+priv fn profile_network(prefix: Prefix) -> Prefix {
+    let length = prefix.length
+    let ip: std.sys.IpAddr = match prefix.ip {
+        .V4(ip) => {
+            let addr = if length == 0 { 0u32 } else { ip.addr & (0xffffffffu32 << (32u8 - length)) }
+            .V4(std.sys.Ipv4Addr { addr })
+        },
+        .V6(ip) => {
+            let hi = if length == 0 { 0u64 }
+                     else if length < 64 { ip.hi & (std.u64.MAX << (64u8 - length)) }
+                     else { ip.hi }
+            let lo = if length <= 64 { 0u64 } else { ip.lo & (std.u64.MAX << (128u8 - length)) }
+            .V6(std.sys.Ipv6Addr { hi, lo })
+        },
+    }
+    Prefix { ip, length }
+}
+
+priv fn profile_endpoint(value: [u8], invalid: ConfigError) -> Endpoint fails { ConfigError } {
+    let literal: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_bytes(value)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    if literal is .Some(addr) {
+        if addr.port() == 0 { fail invalid }
+        return .Literal(addr)
+    }
+    let colon = std.bytes.find_byte(value, 0, value.len(), ':')
+    if colon == value.len() { fail invalid }
+    let name = value[..colon]
+    if !profile_hostname(name) { fail invalid }
+    let digits = value[colon + 1..]
+    if digits.len() > 1 && digits[0] == '0' { fail invalid }
+    let port = profile_number(digits, invalid)?
+    if port == 0 { fail invalid }
+    let host = try { std.text.from_utf8_slice(name)? } catch { std.Malformed { .. } => { fail invalid } }
+    .Hostname { host, port }
+}
+
+priv fn profile_hostname(value: [u8]) -> bool {
+    let end = value.len()
+    if end > 0 && value[end - 1] == '.' { end = end - 1 }
+    if end == 0 || end > 253 { return false }
+    let start = 0u64
+    let numeric = true
+    while true {
+        let stop = std.bytes.find_byte(value, start, end, '.')
+        if stop == start || stop - start > 63 || value[start] == '-' || value[stop - 1] == '-' { return false }
+        for byte in value[start..stop] {
+            if byte >= '0' && byte <= '9' { continue }
+            if !((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || byte == '-') { return false }
+            numeric = false
+        }
+        if stop == end { break }
+        start = stop + 1
+    }
+    !numeric
+}
