@@ -144,6 +144,15 @@ pub fn parse_profile(text: [u8]) -> Profile fails { ConfigError } {
                 if public_key is .Some(_) { fail duplicate }
                 let decoded = [0u8; 32]
                 profile_decode_key(value, mut decoded, line, field)?
+                // Use a fixed public scalar to validate the peer without touching the private key.
+                let check = [0u8; 32]
+                try {
+                    std.crypto.x25519_shared_into([42u8; 32], decoded, mut check)?
+                } catch {
+                    std.crypto.X25519Error.LowOrderPoint => {
+                        fail ConfigError { line, field: .Some(field), reason: .InvalidKey }
+                    },
+                }
                 public_key = .Some(decoded)
             },
             .PresharedKey => {
