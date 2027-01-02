@@ -1,0 +1,61 @@
+namespace veilnet
+
+test "handshake_reject_invalid_packets_without_losing_attempt" {
+    let profile = handshake_fixture_profile(HANDSHAKE_FIXTURE_PEER, false)?
+    defer Profile.release(move profile)
+    let entropy = handshake_fixture_input()?
+    let pending = initiate(profile, move entropy)?
+    defer Pending.release(move pending)
+    let response = std.enc.hex_decode_vec(HANDSHAKE_FIXTURE_RESPONSE)?
+    let now = HANDSHAKE_FIXTURE_NOW + 1
+    assert handshake_response_error(mut pending, response.view_of()[..91], now) is .Some(.Invalid)
+    let cookie = [0u8; 64]
+    cookie[0] = 3
+    assert handshake_response_error(mut pending, cookie, now) is .Some(.Invalid)
+    let bad = response.clone()
+    bad[1] = 1
+    assert handshake_response_error(mut pending, bad.view_of(), now) is .Some(.Invalid)
+    bad[1] = 0
+    bad[8] = bad[8] ^ 1
+    assert handshake_response_error(mut pending, bad.view_of(), now) is .Some(.Rejected)
+    bad[8] = response[8]
+    bad[60] = bad[60] ^ 1
+    assert handshake_response_error(mut pending, bad.view_of(), now) is .Some(.Rejected)
+    // Same initiator and responder, valid MAC1, but an empty-message tag under a different PSK.
+    let different_psk = std.enc.hex_decode_vec(HANDSHAKE_FIXTURE_PSK_RESPONSE)?
+    assert handshake_response_error(mut pending, different_psk.view_of(), now) is .Some(.Rejected)
+    let session = accept_response(mut pending, response.view_of(), now)?
+    defer std.mem.volatile_zero(mut session.send_key)
+    defer std.mem.volatile_zero(mut session.receive_key)
+    assert session.remote_index == 0x90abcdefu32
+    assert handshake_response_error(mut pending, response.view_of(), now) is .Some(.Expired)
+}
+
+test "handshake_reject_configured_peer_mismatch" {
+    let profile = handshake_fixture_profile("ZLEBsdC+WocEvQePmJUAF8A+jp+VIvGI3RKNmEbUhGY=", false)?
+    defer Profile.release(move profile)
+    let entropy = handshake_fixture_input()?
+    let pending = initiate(profile, move entropy)?
+    defer Pending.release(move pending)
+    let response = std.enc.hex_decode_vec(HANDSHAKE_FIXTURE_RESPONSE)?
+    assert handshake_response_error(mut pending, response.view_of(), HANDSHAKE_FIXTURE_NOW + 1) is .Some(.Rejected)
+}
+
+test "handshake_reject_expired_attempt" {
+    let profile = handshake_fixture_profile(HANDSHAKE_FIXTURE_PEER, false)?
+    defer Profile.release(move profile)
+    let entropy = handshake_fixture_input()?
+    let pending = initiate(profile, move entropy)?
+    defer Pending.release(move pending)
+    let response = std.enc.hex_decode_vec(HANDSHAKE_FIXTURE_RESPONSE)?
+    assert handshake_response_error(mut pending, response.view_of(), HANDSHAKE_FIXTURE_NOW + 5000000000) is .Some(.Expired)
+}
+
+priv fn handshake_response_error(mut pending: Pending, packet: [u8], now: u64) -> Option<ProtocolError> {
+    try {
+        let session = accept_response(mut pending, packet, now)?
+        std.mem.volatile_zero(mut session.send_key)
+        std.mem.volatile_zero(mut session.receive_key)
+        .None
+    } catch { e => .Some(e) }
+}

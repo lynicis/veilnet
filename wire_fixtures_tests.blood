@@ -1,0 +1,81 @@
+namespace veilnet
+
+// Independent Python cryptography X25519/ChaCha20Poly1305 and hashlib.blake2s/hmac,
+// following https://www.wireguard.com/protocol/. Synthetic sequential key bytes only.
+const HANDSHAKE_FIXTURE_INIT: str = "010000007856341264b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d48466158a0e4ca242d151ca97ab90159a98b67e616625e68b4065d357376b6598e644ad7d678c0295d22de4cb43d5135581ed36346bfa7cf42a12266235863f4efbc62519f49f8f62661b44a6a843d701a9a153119efa9f3fda00fe705bb100000000000000000000000000000000"
+const HANDSHAKE_FIXTURE_RESPONSE: str = "02000000efcdab9078563412244fe3b963e899dd295baffce248d3530f3a9a7479ba063002680ebfe7adad49875114ef88c5de31a0f0b4a8829d7b72d09ad6dffcbce9966bfa45fd9f9c37af00000000000000000000000000000000"
+const HANDSHAKE_FIXTURE_PSK_RESPONSE: str = "02000000efcdab9078563412244fe3b963e899dd295baffce248d3530f3a9a7479ba063002680ebfe7adad49b1f15013fcf37da7dc800a711e96d4ea191a8d8faea3529e07793ca06cd08b3b00000000000000000000000000000000"
+const HANDSHAKE_FIXTURE_PEER: str = "WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns="
+const HANDSHAKE_FIXTURE_NOW: u64 = 9000000000
+
+priv layer HandshakeFixtureRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if n != 36 { fail std.os.Errno { code: 22 } }
+        let bytes = Vec.with_capacity<u8>(36)
+        for i in 65u8..97u8 { bytes.push(i) }
+        bytes.push_bytes([0x78, 0x56, 0x34, 0x12])
+        bytes
+    }
+}
+
+fn handshake_fixture_profile(peer: str, psk: bool) -> Profile fails { ConfigError } {
+    let psk_line = if psk { "PresharedKey=gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A=\n" } else { "" }
+    let config = "[Interface]\nPrivateKey=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress=10.0.0.1/32\n[Peer]\nPublicKey=$peer\n${psk_line}Endpoint=127.0.0.1:1234\nAllowedIPs=10.0.0.2/32\n"
+    let bytes = std.bytes.of_str(config)
+    parse_profile(bytes.view_of())?
+}
+
+fn handshake_fixture_input() -> InitiatorInput fails { std.Malformed } {
+    let ephemeral = [0u8; 32]
+    let timestamp = [0u8; 12]
+    let _ = std.enc.hex_decode("4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60", mut ephemeral)?
+    let _ = std.enc.hex_decode("400000006553f10a075bcd15", mut timestamp)?
+    handshake_input(mut ephemeral, timestamp, 0x12345678, HANDSHAKE_FIXTURE_NOW)
+}
+
+test "handshake_entropy_and_wall_clock_encode_reference_packet" {
+    let profile = handshake_fixture_profile(HANDSHAKE_FIXTURE_PEER, false)?
+    defer Profile.release(move profile)
+    provide { HandshakeFixtureRandom, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000123456789 })
+        let entropy = initiator_input(HANDSHAKE_FIXTURE_NOW)?
+        let pending = initiate(profile, move entropy)?
+        defer Pending.release(move pending)
+        let initiation = std.enc.hex_decode_vec(HANDSHAKE_FIXTURE_INIT)?
+        assert std.crypto.ct_eq(pending.packet(), initiation.view_of())
+    }
+}
+
+test "handshake_reference_without_psk" {
+    handshake_reference(false, HANDSHAKE_FIXTURE_RESPONSE,
+        "c5f330b6dc92c8bd4124800733b33cd9d7e5dd2ac8c782e1b558f9b2b60804d8",
+        "df0e53eac779a4c1ab023907c8dda549efdbf8ca9a4ce931ba1d27a2a8be73f9")?
+}
+
+test "handshake_reference_with_psk" {
+    handshake_reference(true, HANDSHAKE_FIXTURE_PSK_RESPONSE,
+        "248a29611829aaf7ee8bc8e87df805c1019f08f82d80eb79b7625821ba0a1317",
+        "848308e622b3e15e5ebc5312111efc31082e86c85e9ee93fe8c5aa7f972cc9c3")?
+}
+
+priv fn handshake_reference(psk: bool, response: str, send_key: str, receive_key: str)
+needs { std.test.Asserts } fails { ConfigError, ProtocolError, std.Malformed } {
+    let profile = handshake_fixture_profile(HANDSHAKE_FIXTURE_PEER, psk)?
+    defer Profile.release(move profile)
+    let entropy = handshake_fixture_input()?
+    let pending = initiate(profile, move entropy)?
+    defer Pending.release(move pending)
+    let initiation = std.enc.hex_decode_vec(HANDSHAKE_FIXTURE_INIT)?
+    assert std.crypto.ct_eq(pending.packet(), initiation.view_of())
+    let packet = std.enc.hex_decode_vec(response)?
+    let session = accept_response(mut pending, packet.view_of(), HANDSHAKE_FIXTURE_NOW + 1)?
+    defer std.mem.volatile_zero(mut session.send_key)
+    defer std.mem.volatile_zero(mut session.receive_key)
+    assert session.local_index == 0x12345678u32
+    assert session.remote_index == 0x90abcdefu32
+    assert session.created_ns == HANDSHAKE_FIXTURE_NOW + 1
+    let expected_send = std.enc.hex_decode_vec(send_key)?
+    let expected_receive = std.enc.hex_decode_vec(receive_key)?
+    assert std.crypto.ct_eq(session.send_key, expected_send.view_of())
+    assert std.crypto.ct_eq(session.receive_key, expected_receive.view_of())
+}

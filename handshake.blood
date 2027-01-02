@@ -1,0 +1,240 @@
+namespace veilnet
+
+priv const HANDSHAKE_RESPONSE_LEN: u64 = 92
+priv const HANDSHAKE_RETRY_NS: u64 = 5000000000
+priv const HANDSHAKE_NONCE: [u8; 12] = [0u8; 12]
+
+pub linear struct InitiatorInput {
+    priv ephemeral: [u8; 32],
+    priv timestamp: [u8; 12],
+    priv index: u32,
+    priv now_ns: u64,
+}
+
+pub linear struct Pending {
+    priv initiation: [u8; 148],
+    priv index: u32,
+    priv started_ns: u64,
+    priv active: bool,
+    priv ephemeral: [u8; 32],
+    priv static_private: [u8; 32],
+    priv preshared: [u8; 32],
+    priv chain: [u8; 32],
+    priv hash: [u8; 32],
+    priv response_mac_key: [u8; 32],
+}
+
+/// Draw a fresh ephemeral and sender index and encode the UTC wall clock as WireGuard TAI64N.
+pub fn initiator_input(now_ns: u64) -> InitiatorInput
+needs { std.sys.Random, std.sys.Clock } fails { ProtocolError } {
+    let random = try { std.sys.Random.bytes(36)? } catch { std.os.Errno { .. } => { fail .Invalid } }
+    defer std.Vec.zeroize(mut random)
+    let bytes = random.view_of()
+    let ephemeral = [0u8; 32]
+    handshake_copy(mut ephemeral, bytes[..32])
+    handshake_input(mut ephemeral, handshake_timestamp(std.sys.Clock.wall().ns),
+        std.bytes.load_u32_le(bytes, 32), now_ns)
+}
+
+/// Wipe entropy if the attempt is abandoned before initiation.
+pub fn InitiatorInput.release(move entropy: InitiatorInput) {
+    let InitiatorInput { ephemeral, .. } = move entropy
+    std.mem.volatile_zero(mut ephemeral)
+}
+
+priv fn handshake_input(mut ephemeral: [u8; 32], timestamp: [u8; 12], index: u32, now_ns: u64) -> InitiatorInput {
+    let input = InitiatorInput { ephemeral, timestamp, index, now_ns }
+    std.mem.volatile_zero(mut ephemeral)
+    input
+}
+
+priv fn handshake_timestamp(ns: i64) -> [u8; 12] {
+    let seconds = ns / 1000000000
+    let nanos = ns % 1000000000
+    if nanos < 0 {
+        seconds = seconds - 1
+        nanos = nanos + 1000000000
+    }
+    let encoded = [0u8; 12]
+    std.bytes.store_u64_be_slice(mut encoded, 0, (4611686018427387914i64 + seconds).to_u64())
+    std.bytes.store_u32_be_slice(mut encoded, 8, nanos.to_u32())
+    encoded
+}
+
+pub fn Pending.packet(pending: Pending) -> [u8] from { pending } { pending.initiation[..] }
+pub fn Pending.local_index(pending: Pending) -> u32 { pending.index }
+
+pub fn Pending.release(move pending: Pending) {
+    pending.clear_handshake()
+    let Pending { .. } = move pending
+}
+
+priv fn Pending.clear_handshake(mut pending: Pending) {
+    pending.active = false
+    std.mem.volatile_zero(mut pending.ephemeral)
+    std.mem.volatile_zero(mut pending.static_private)
+    std.mem.volatile_zero(mut pending.preshared)
+    std.mem.volatile_zero(mut pending.chain)
+    std.mem.volatile_zero(mut pending.hash)
+}
+
+pub fn initiate(profile: Profile, move entropy: InitiatorInput) -> Pending fails { ProtocolError } {
+    let InitiatorInput { ephemeral, timestamp, index, now_ns } = move entropy
+    defer std.mem.volatile_zero(mut ephemeral)
+    let static_private = [0u8; 32]
+    defer std.mem.volatile_zero(mut static_private)
+    handshake_copy(mut static_private, profile.private_key())
+    let remote_public = profile.peer.public_key
+    let static_public = std.crypto.x25519_public(static_private)
+    let ephemeral_public = std.crypto.x25519_public(ephemeral)
+
+    let chain = handshake_hash("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", [])
+    defer std.mem.volatile_zero(mut chain)
+    let hash = handshake_hash(chain, "WireGuard v1 zx2c4 Jason@zx2c4.com")
+    defer std.mem.volatile_zero(mut hash)
+    hash = handshake_hash(hash, remote_public)
+    hash = handshake_hash(hash, ephemeral_public)
+    handshake_mix_key(mut chain, ephemeral_public)?
+
+    let packet = [0u8; 148]
+    packet[0] = 1
+    std.bytes.store_u32_le_slice(mut packet, 4, index)
+    handshake_copy(mut packet[8..40], ephemeral_public)
+    handshake_seal(mut chain, mut hash, ephemeral, remote_public, static_public, mut packet[40..88])?
+    handshake_seal(mut chain, mut hash, static_private, remote_public, timestamp, mut packet[88..116])?
+    let init_mac = handshake_mac1(handshake_hash("mac1----", remote_public), packet[..116])?
+    handshake_copy(mut packet[116..132], init_mac)
+
+    let preshared = profile.peer.with_preshared_key() { key =>
+        let bytes = [0u8; 32]
+        if key is .Some(value) { handshake_copy(mut bytes, value) }
+        bytes
+    }
+    defer std.mem.volatile_zero(mut preshared)
+    Pending {
+        initiation: packet, index, started_ns: now_ns, active: true,
+        ephemeral, static_private, preshared, chain, hash,
+        response_mac_key: handshake_hash("mac1----", static_public),
+    }
+}
+
+/// Use the same monotonic clock as initiation. An attempt expires at the five-second retry boundary.
+/// A rejected datagram does not consume the attempt; success and expiry wipe its secrets.
+pub fn accept_response(mut pending: Pending, packet: [u8], now_ns: u64) -> Session fails { ProtocolError } {
+    if !pending.active { fail .Expired }
+    if now_ns < pending.started_ns || now_ns - pending.started_ns >= HANDSHAKE_RETRY_NS {
+        pending.clear_handshake()
+        fail .Expired
+    }
+    // Cookie messages have a different packet type and are unsupported by this entry point.
+    if packet.len() != HANDSHAKE_RESPONSE_LEN || std.bytes.load_u32_le(packet, 0) != 2 { fail .Invalid }
+    if std.bytes.load_u32_le(packet, 8) != pending.index { fail .Rejected }
+    let mac = handshake_mac1(pending.response_mac_key, packet[..60])?
+    if !std.crypto.ct_eq(mac, packet[60..76]) { fail .Rejected }
+
+    let remote_ephemeral = [0u8; 32]
+    handshake_copy(mut remote_ephemeral, packet[12..44])
+    let chain = pending.chain
+    defer std.mem.volatile_zero(mut chain)
+    handshake_mix_key(mut chain, remote_ephemeral)?
+    let shared_key = [0u8; 32]
+    defer std.mem.volatile_zero(mut shared_key)
+    handshake_dh(pending.ephemeral, remote_ephemeral, mut shared_key)?
+    handshake_mix_key(mut chain, shared_key)?
+    handshake_dh(pending.static_private, remote_ephemeral, mut shared_key)?
+    handshake_mix_key(mut chain, shared_key)?
+
+    let derived = [0u8; 96]
+    defer std.mem.volatile_zero(mut derived)
+    handshake_kdf(chain, pending.preshared, mut derived)?
+    let hash = handshake_hash(pending.hash, remote_ephemeral)
+    defer std.mem.volatile_zero(mut hash)
+    hash = handshake_hash(hash, derived[32..64])
+    let key = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    handshake_copy(mut key, derived[64..96])
+    let empty = [0u8; 1]
+    try { std.crypto.chacha20_poly1305_open_into(key, HANDSHAKE_NONCE, hash, packet[44..60], mut empty[..0])? } catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => { fail .Rejected },
+    }
+    // The final transcript hash is not an input to the session split.
+    let transport_keys = [0u8; 64]
+    defer std.mem.volatile_zero(mut transport_keys)
+    handshake_kdf(derived[..32], [], mut transport_keys)?
+    let send_key = [0u8; 32]
+    let receive_key = [0u8; 32]
+    defer std.mem.volatile_zero(mut send_key)
+    defer std.mem.volatile_zero(mut receive_key)
+    handshake_copy(mut send_key, transport_keys[..32])
+    handshake_copy(mut receive_key, transport_keys[32..64])
+    pending.clear_handshake()
+    Session {
+        local_index: pending.index, remote_index: std.bytes.load_u32_le(packet, 4),
+        send_key, receive_key, created_ns: now_ns,
+    }
+}
+
+priv fn handshake_copy(mut dst: [u8], src: [u8]) {
+    for i in 0..src.len() { dst[i] = src[i] }
+}
+
+priv fn handshake_hash(a: [u8], b: [u8]) -> [u8; 32] {
+    let hash = std.crypto.Blake2s.new()
+    let out = [0u8; 32]
+    hash.update(a)
+    hash.update(b)
+    hash.finish_into_wipe(mut out)
+    out
+}
+
+priv fn handshake_mac1(key: [u8; 32], data: [u8]) -> [u8; 16] fails { ProtocolError } {
+    let hash = try { std.crypto.Blake2s.new_keyed(key, 16)? } catch {
+        std.crypto.Blake2sError.InvalidKeyLength | std.crypto.Blake2sError.InvalidOutputLength => { fail .Invalid },
+    }
+    let mac = [0u8; 16]
+    hash.update(data)
+    hash.finish_into_wipe(mut mac)
+    mac
+}
+
+priv fn handshake_dh(key: [u8; 32], peer: [u8; 32], mut out: [u8]) fails { ProtocolError } {
+    try { std.crypto.x25519_shared_into(key, peer, mut out)? } catch {
+        std.crypto.X25519Error.LowOrderPoint => { fail .Rejected },
+    }
+}
+
+priv fn handshake_kdf(chain: [u8], input: [u8], mut out: [u8]) fails { ProtocolError } {
+    let prk = std.crypto.hkdf_blake2s_extract(chain, input)
+    defer std.mem.volatile_zero(mut prk)
+    handshake_expand(prk, mut out)?
+}
+
+priv fn handshake_expand(prk: [u8], mut out: [u8]) fails { ProtocolError } {
+    try { std.crypto.hkdf_blake2s_expand_into(prk, [], mut out)? } catch {
+        std.crypto.HkdfError.OutputTooLong => { fail .Buffer },
+    }
+}
+
+priv fn handshake_mix_key(mut chain: [u8; 32], input: [u8]) fails { ProtocolError } {
+    let prk = std.crypto.hkdf_blake2s_extract(chain, input)
+    defer std.mem.volatile_zero(mut prk)
+    handshake_expand(prk, mut chain)?
+}
+
+priv fn handshake_seal(mut chain: [u8; 32], mut hash: [u8; 32], private_key: [u8; 32],
+    public_key: [u8; 32], plain: [u8], mut out: [u8]) fails { ProtocolError } {
+    let shared_key = [0u8; 32]
+    defer std.mem.volatile_zero(mut shared_key)
+    handshake_dh(private_key, public_key, mut shared_key)?
+    let derived = [0u8; 64]
+    defer std.mem.volatile_zero(mut derived)
+    handshake_kdf(chain, shared_key, mut derived)?
+    handshake_copy(mut chain, derived[..32])
+    let key = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    handshake_copy(mut key, derived[32..64])
+    try { std.crypto.chacha20_poly1305_seal_into(key, HANDSHAKE_NONCE, hash, plain, mut out)? } catch {
+        std.crypto.AeadSealError.InputTooLong => { fail .Buffer },
+    }
+    hash = handshake_hash(hash, out)
+}
