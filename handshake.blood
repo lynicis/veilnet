@@ -15,6 +15,7 @@ pub linear struct Pending {
     priv initiation: [u8; 148],
     priv index: u32,
     priv started_ns: u64,
+    priv mtu: u16,
     priv active: bool,
     priv ephemeral: [u8; 32],
     priv static_private: [u8; 32],
@@ -112,7 +113,7 @@ pub fn initiate(profile: Profile, move entropy: InitiatorInput) -> Pending fails
     }
     defer std.mem.volatile_zero(mut preshared)
     Pending {
-        initiation: packet, index, started_ns: now_ns, active: true,
+        initiation: packet, index, started_ns: now_ns, mtu: profile.mtu ?? 1420, active: true,
         ephemeral, static_private, preshared, chain, hash,
         response_mac_key: handshake_hash("mac1----", static_public),
     }
@@ -170,7 +171,7 @@ pub fn accept_response(mut pending: Pending, packet: [u8], now_ns: u64) -> Sessi
     pending.clear_handshake()
     Session {
         local_index: pending.index, remote_index: std.bytes.load_u32_le(packet, 4),
-        send_key, receive_key, created_ns: now_ns,
+        send_key, receive_key, created_ns: now_ns, mtu: pending.mtu,
     }
 }
 

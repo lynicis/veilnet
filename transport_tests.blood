@@ -139,6 +139,29 @@ test "transport_ipv6_and_mtu_capped_zero_padding" {
     assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Invalid)
 }
 
+test "transport_caps_outbound_padding_at_tunnel_mtu" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    let session = transport_test_session()
+    defer Session.wipe(mut session)
+    let ip = [0u8; 1420]
+    for i in 0..40u64 { ip[i] = TRANSPORT_TEST_IP6[i] }
+    let frame = [0u8; 1456]
+
+    // 1,420 bytes already fill the inner MTU; with WireGuard, UDP, and IPv6 this is 1,500 bytes.
+    ip[4] = 0x05
+    ip[5] = 0x64
+    assert seal_ip(mut session, profile.peer, ip, mut frame, TRANSPORT_TEST_NOW)? == 1452
+    ip[5] = 0x63
+    assert seal_ip(mut session, profile.peer, ip[..1419], mut frame, TRANSPORT_TEST_NOW)? == 1452
+
+    session.mtu = 1403
+    ip[5] = 0x50
+    assert seal_ip(mut session, profile.peer, ip[..1400], mut frame, TRANSPORT_TEST_NOW)? == 1435
+    ip[5] = 0x54
+    assert transport_test_seal_error(mut session, profile.peer, ip[..1404], mut frame, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+}
+
 test "transport_rejects_malformed_ip_lengths_and_padding" {
     let profile = transport_test_profile()?
     defer Profile.release(move profile)

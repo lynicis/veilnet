@@ -18,6 +18,7 @@ pub struct Session {
     send_key: [u8; 32],
     receive_key: [u8; 32],
     created_ns: u64 = 0,
+    mtu: u16 = 1420,
     priv send_counter: u64 = 0,
     priv receive_counter: u64 = 0,
     priv receive_bits: [u64; 128] = [0; 128],
@@ -46,13 +47,15 @@ pub fn Prefix.contains(prefix: Prefix, ip: std.sys.IpAddr) -> bool {
 /// Seals one complete IP packet or an empty keepalive. Time is monotonic nanoseconds.
 pub fn seal_ip(mut session: Session, peer: Peer, ip: [u8], mut out: [u8], now_ns: u64) -> u64 fails { ProtocolError } {
     if transport_expired(session, now_ns) || session.send_counter >= TRANSPORT_REJECT_COUNTER { fail .Expired }
-    if ip.len() > TRANSPORT_MAX_PADDED { fail .Invalid }
+    let mtu = session.mtu.to_u64()
+    if ip.len() > mtu || ip.len() > TRANSPORT_MAX_PADDED { fail .Invalid }
     if ip.len() != 0 {
         let (length, destination) = transport_inner(ip, false)?
         if length != ip.len() { fail .Invalid }
         if !transport_allowed(peer, destination) { fail .Rejected }
     }
-    let padded = transport_padded(ip.len())
+    let rounded = transport_padded(ip.len())
+    let padded = if rounded > mtu { mtu } else { rounded }
     let written = padded + TRANSPORT_OVERHEAD
     if out.len() < written { fail .Buffer }
     let nonce = transport_nonce(session.send_counter)
