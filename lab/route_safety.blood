@@ -1,0 +1,15 @@
+namespace veilnet
+
+priv fn route_is_safe(profile: Profile, endpoint: std.sys.IpAddr, target: u32) -> bool {
+    if profile.addresses.is_empty() || profile.addresses[0].length != 32 { return false }
+    if !(profile.addresses[0].ip is .V4(_)) { return false }
+    for route in profile.peer.allowed_ips {
+        let .V4(ip) = route.ip else { return false }
+        if route.length == 0 || route.length > 32 { return false }
+        let shift = 32u32 - route.length.to_u32()
+        let mask = 0xffffffffu32 << shift
+        if (ip.bits() & mask) != ip.bits() { return false }
+        if (target & mask) != ip.bits() || Prefix.contains(route, endpoint) { return false }
+    }
+    true
+}

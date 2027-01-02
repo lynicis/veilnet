@@ -1,3 +1,7 @@
+Package {
+    name: "veilnet"
+    version: "0.1.0"
+    entry: "veilnet.main"
     ffi: Ffi {
         symbols: [
             "if_nametoindex", "launch_activate_socket", "free", "geteuid",
@@ -7,3 +11,4 @@
         ]
         macos: Link { frameworks: ["Security", "CoreFoundation"] }
     }
+}

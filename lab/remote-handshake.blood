@@ -1,0 +1,31 @@
+namespace veilnet
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try { probe()? } catch {
+            ConnectError.Timeout => 4u8,
+            _ => 1u8,
+        }
+    }
+}
+
+priv fn probe() -> u8 needs { std.sys.Host, std.os.Libc }     fails { std.sys.IoError, ConnectError, std.os.Errno, std.Malformed, ConfigError, ProtocolError } {
+    let path = std.os.args()[0]
+    let bytes = read_configuration(path)?
+    defer bytes.zeroize()
+    let profile = parse_profile(bytes)?
+    defer Profile.release(move profile)
+    let .Literal(remote) = profile.peer.endpoint else { return 2u8 }
+    if !remote.is_v4() { return 2u8 }
+    let local = if remote.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    let socket = std.sys.bind_udp(local)?
+    defer std.sys.Net.close_quiet(move socket)
+    let session = authenticate(profile, socket, remote, 15, -1)?
+    defer session.wipe()
+    let wire = [0u8; 32]
+    let n = seal_ip(mut session, profile.peer, [], mut wire, std.sys.Clock.now())?
+    send_datagram(socket, remote, wire[0..n])?
+    std.sys.Stdio.write_out("remote handshake accepted\n")?
+    std.sys.Stdio.write_out("authenticated keepalive sent\n")?
+    0u8
+}

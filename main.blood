@@ -1,3 +1,5 @@
+namespace veilnet
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.Unsafe, Launchd, DarwinInterface, Keychain } {
         let args = std.os.args()
@@ -89,6 +91,8 @@ pub fn main() -> u8 {
             },
         }
     }
+}
+
 priv fn report_failure(code: u8) needs { std.sys.Stdio } {
     let reason = match code {
         2 => "invalid or unsupported tunnel configuration",
@@ -98,3 +102,4 @@ priv fn report_failure(code: u8) needs { std.sys.Stdio } {
         _ => "operation failed",
     }
     std.sys.Stdio.eprintln("veilnet: $reason")
+}

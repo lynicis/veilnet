@@ -1,0 +1,33 @@
+namespace veilnet
+
+pub fn main() -> u8 needs { std.sys.Fs }     fails { std.Malformed } {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = "/Users/lynicis/Library/Mobile Documents/com~apple~CloudDocs/vpn/mullvad_wireguard_ios_all_all"
+        let names = std.sys.Fs.list(root)?
+        for entry in names {
+            if !entry.name.ends_with(".conf") { continue }
+            let path = std.path.join(root, entry.name)
+            if !locally_available(path) { continue }
+            let .Ok(bytes) = try read_configuration(path) else { continue }
+            defer bytes.zeroize()
+            let .Ok(profile) = try parse_profile(bytes) else { continue }
+            defer Profile.release(move profile)
+            let remote = match profile.peer.endpoint {
+                .Literal(address) => address,
+                .Hostname { .. } => continue,
+            }
+            if remote.is_v4() && route_is_safe(profile, remote.ip(), 0x08080808) {
+                std.sys.Stdio.write_out(entry.name)?
+                std.sys.Stdio.write_out("\n")?
+                return 0u8
+            }
+        }
+        2u8
+    }
+}
+
+priv fn locally_available(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat(path) else { return false }
+    stat.blocks != 0
+}
+

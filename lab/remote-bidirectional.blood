@@ -1,0 +1,84 @@
+namespace veilnet
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, DarwinInterface } {
+        try { probe()? } catch {
+            ConnectError.Timeout => 4u8,
+            std.os.Errno { code } => if code == std.os.EPERM || code == std.os.EACCES { 3u8 } else { 1u8 },
+            _ => 1u8,
+        }
+    }
+}
+
+priv fn probe() -> u8 needs { std.sys.Host, std.os.Libc, DarwinInterface }
+    fails { std.sys.IoError, ConnectError, std.os.Errno, std.Malformed, ConfigError, ProtocolError } {
+    let bytes = read_configuration(std.os.args()[0])?
+    defer bytes.zeroize()
+    let profile = parse_profile(bytes)?
+    defer Profile.release(move profile)
+    let .Literal(remote) = profile.peer.endpoint else { return 2u8 }
+    if !remote.is_v4() { return 2u8 }
+    let target = 0x08080808u32
+    if !route_is_safe(profile, remote.ip(), target) { return 2u8 }
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    let session = authenticate(profile, socket, remote, 15, -1)?
+    defer session.wipe()
+    let adapter = open_utun()?
+    defer std.os.close_quiet(move adapter)
+    let .V4(local) = profile.addresses[0].ip else { return 2u8 }
+    configure_utun_v4(adapter, local.bits(), profile.mtu ?? 1420)?
+    add_utun_route(adapter, target, 32)?
+    let echo = icmp_echo(target)
+    let wire = [0u8; 96]
+    let n = seal_ip(mut session, profile.peer, echo, mut wire, std.sys.Clock.now())?
+    send_datagram(socket, remote, wire[0..n])?
+    if !await_reply(socket, adapter, mut session, profile.peer, remote, target)? { return 5u8 }
+    std.sys.Stdio.write_out("bidirectional remote traffic accepted\n")?
+    0u8
+}
+
+priv fn icmp_echo(destination: u32) -> [u8; 28] {
+    let packet = [0u8; 28]
+    packet[0] = 0x45
+    packet[3] = 28
+    packet[8] = 64
+    packet[9] = 1
+    std.bytes.store_u32_be_slice(mut packet, 16, destination)
+    packet[20] = 8
+    packet[27] = 1
+    let sum = internet_checksum(packet[20..])
+    std.bytes.store_u16_be_slice(mut packet, 22, sum)
+    packet
+}
+
+priv fn internet_checksum(data: [u8]) -> u16 {
+    let total: u32 = 0
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        total += std.bytes.load_u16_be(data, i).to_u32()
+        i += 2
+    }
+    if i < data.len() { total += data[i].to_u32() << 8 }
+    while total > 0xffff { total = (total & 0xffff) + (total >> 16) }
+    (0xffffu32 - total).to_u16()
+}
+
+priv fn await_reply(socket: std.os.Fd, adapter: std.os.Fd, mut session: Session, peer: Peer,
+    remote: std.sys.SocketAddr, target: u32) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let batch = std.os.poll_batch_fd(socket.borrow(), std.os.POLLIN)
+    let start = std.sys.Clock.now()
+    let incoming = std.bytes.Bytes.with_capacity(2048)
+    let frame = [0u8; 2048]
+    loop {
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        if elapsed >= 5000 { return false }
+        if std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 5000 - elapsed.to_i32())? == 0 { return false }
+        let from = receive_datagram(socket, mut incoming)?
+        if from != remote { continue }
+        let .Ok(n) = try open_ip(mut session, peer, incoming, mut frame, std.sys.Clock.now()) else { continue }
+        if n >= 28 && frame[0] >> 4 == 4 && frame[9] == 1 && frame[20] == 0 &&
+            std.bytes.load_u32_be(frame, 12) == target { return true }
+    }
+}

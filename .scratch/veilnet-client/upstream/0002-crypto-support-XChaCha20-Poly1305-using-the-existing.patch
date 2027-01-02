@@ -1,0 +1,235 @@
+From 6b2dd9089f39fbb1af0783052cdef2de06abf8bb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Emre=20S=C4=B1rmal=C4=B1?= <lynicis@protonmail.com>
+Date: Fri, 1 Jan 2027 21:22:02 +0300
+Subject: [PATCH 2/2] crypto: support XChaCha20-Poly1305 using the existing
+ ChaCha rounds
+
+---
+ std/crypto/chacha20_poly1305.blood        | 31 +++++---
+ std/crypto/xchacha20_poly1305.blood       | 56 +++++++++++++
+ std/crypto/xchacha20_poly1305_tests.blood | 95 +++++++++++++++++++++++
+ 3 files changed, 172 insertions(+), 10 deletions(-)
+ create mode 100644 std/crypto/xchacha20_poly1305.blood
+ create mode 100644 std/crypto/xchacha20_poly1305_tests.blood
+
+diff --git a/std/crypto/chacha20_poly1305.blood b/std/crypto/chacha20_poly1305.blood
+index 41899af..5235d03 100644
+--- a/std/crypto/chacha20_poly1305.blood
++++ b/std/crypto/chacha20_poly1305.blood
+@@ -81,25 +81,27 @@ priv fn cc_round(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+     x[b] = (x[b] ^ x[c]).rotate_left(7)
+ }
+ 
+-/// The state every block of one message starts from (§2.3): the constants, the key and the
+-/// nonce, with the counter's word left at zero for `cc_block_words` to fill. It is read once a
+-/// message and not once a block. `s` holds the key, so the caller that owns it wipes it.
+-priv fn cc_state(key: [u8; 32], nonce: [u8; 12], mut s: [u32; 16]) {
++/// The constants and key are shared by ChaCha20 and HChaCha20.
++@inline
++priv fn cc_state_key(key: [u8; 32], mut s: [u32; 16]) {
+     s[0] = CC_SIGMA0
+     s[1] = CC_SIGMA1
+     s[2] = CC_SIGMA2
+     s[3] = CC_SIGMA3
+     for i in 0..8 { s[4 + i] = std.bytes.load_u32_le(key, 4 * i) }
++}
++
++/// The state every block of one message starts from (§2.3): the constants, the key and the
++/// nonce, with the counter's word left at zero for `cc_block_words` to fill. It is read once a
++/// message and not once a block. `s` holds the key, so the caller that owns it wipes it.
++priv fn cc_state(key: [u8; 32], nonce: [u8; 12], mut s: [u32; 16]) {
++    cc_state_key(key, mut s)
+     s[12] = 0
+     for i in 0..3 { s[13 + i] = std.bytes.load_u32_le(nonce, 4 * i) }
+ }
+ 
+-/// The block function's sixteen words (§2.3), written over `x`: `s` with `counter` in its word,
+-/// through ten double rounds, each word added back to the one it started from. The counter is a
+-/// word of its own and never carries into the nonce. `x` is keystream, so the caller wipes it.
+-priv fn cc_block_words(s: [u32; 16], counter: u32, mut x: [u32; 16]) {
+-    for i in 0..16 { x[i] = s[i] }
+-    x[12] = counter
++@inline
++priv fn cc_permute(mut x: [u32; 16]) {
+     for _ in 0..10 {
+         cc_round(mut x, 0, 4, 8, 12)
+         cc_round(mut x, 1, 5, 9, 13)
+@@ -110,6 +112,15 @@ priv fn cc_block_words(s: [u32; 16], counter: u32, mut x: [u32; 16]) {
+         cc_round(mut x, 2, 7, 8, 13)
+         cc_round(mut x, 3, 4, 9, 14)
+     }
++}
++
++/// The block function's sixteen words (§2.3), written over `x`: `s` with `counter` in its word,
++/// through ten double rounds, each word added back to the one it started from. The counter is a
++/// word of its own and never carries into the nonce. `x` is keystream, so the caller wipes it.
++priv fn cc_block_words(s: [u32; 16], counter: u32, mut x: [u32; 16]) {
++    for i in 0..16 { x[i] = s[i] }
++    x[12] = counter
++    cc_permute(mut x)
+     for i in 0..16 { x[i] = x[i].wrapping_add(s[i]) }
+     x[12] = x[12].wrapping_add(counter)
+ }
+diff --git a/std/crypto/xchacha20_poly1305.blood b/std/crypto/xchacha20_poly1305.blood
+new file mode 100644
+index 0000000..14872c9
+--- /dev/null
++++ b/std/crypto/xchacha20_poly1305.blood
+@@ -0,0 +1,56 @@
++/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
++/// XChaCha20-Poly1305 (`draft-irtf-cfrg-xchacha-03`, §2).
++namespace std.crypto;
++
++priv fn xcc_hchacha20(key: [u8; 32], nonce: [u8], mut subkey: [u8; 32]) requires nonce.len == 16 {
++    let x: [u32; 16] = [0; 16]
++    defer std.mem.volatile_zero_slice(mut x)
++    cc_state_key(key, mut x)
++    for i in 0..4 { x[12 + i] = std.bytes.load_u32_le(nonce, 4 * i) }
++    cc_permute(mut x)
++    // HChaCha20 emits the first and last rows without ChaCha20's feed-forward addition.
++    for i in 0..4 {
++        std.bytes.store_u32_le_slice(mut subkey, 4 * i, x[i])
++        std.bytes.store_u32_le_slice(mut subkey, 16 + 4 * i, x[12 + i])
++    }
++}
++
++priv fn xcc_derive(key: [u8; 32], nonce: [u8; 24], mut subkey: [u8; 32]) -> [u8; 12] {
++    xcc_hchacha20(key, nonce[0..16], mut subkey)
++    let subnonce: [u8; 12] = [0; 12]
++    for i in 0..8 { subnonce[4 + i] = nonce[16 + i] }
++    subnonce
++}
++
++/// Writes ciphertext followed by a 16-byte tag into an exact-sized buffer, without allocating.
++/// Fails [[AeadSealError.InputTooLong]] above [[CHACHA20_POLY1305_MAX_LEN]], leaving `out`
++/// untouched. Never reuse a nonce with the same key.
++pub fn xchacha20_poly1305_seal_into(
++    key: [u8; 32],
++    nonce: [u8; 24],
++    aad: [u8],
++    plain: [u8],
++    mut out: [u8],
++) fails { AeadSealError } requires out.len >= 16 && out.len - 16 == plain.len {
++    let subkey: [u8; 32] = [0; 32]
++    defer std.mem.volatile_zero(mut subkey)
++    let subnonce = xcc_derive(key, nonce, mut subkey)
++    chacha20_poly1305_seal_into(subkey, subnonce, aad, plain, mut out)?
++}
++
++/// Opens ciphertext followed by a 16-byte tag into an exact-sized buffer, without allocating.
++/// Check the length before calling with untrusted input: `sealed` must contain at least the tag.
++/// On [[AeadOpenError.BadTag]], wipes `out` before returning; on [[AeadOpenError.InputTooLong]],
++/// leaves it untouched.
++pub fn xchacha20_poly1305_open_into(
++    key: [u8; 32],
++    nonce: [u8; 24],
++    aad: [u8],
++    sealed: [u8],
++    mut out: [u8],
++) fails { AeadOpenError } requires sealed.len >= 16 && out.len == sealed.len - 16 {
++    let subkey: [u8; 32] = [0; 32]
++    defer std.mem.volatile_zero(mut subkey)
++    let subnonce = xcc_derive(key, nonce, mut subkey)
++    chacha20_poly1305_open_into(subkey, subnonce, aad, sealed, mut out)?
++}
+diff --git a/std/crypto/xchacha20_poly1305_tests.blood b/std/crypto/xchacha20_poly1305_tests.blood
+new file mode 100644
+index 0000000..aea2447
+--- /dev/null
++++ b/std/crypto/xchacha20_poly1305_tests.blood
+@@ -0,0 +1,95 @@
++namespace std.crypto;
++
++priv fn xcct_key() -> [u8; 32] {
++    let key: [u8; 32] = [0; 32]
++    for i in 0u64..32 { key[i] = (0x80 + i).to_u8() }
++    key
++}
++
++priv fn xcct_nonce() -> [u8; 24] {
++    let nonce: [u8; 24] = [0; 24]
++    for i in 0u64..24 { nonce[i] = (0x40 + i).to_u8() }
++    nonce
++}
++
++priv const XCCT_AAD: [u8; 12] = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7]
++
++// https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha-03#section-2.2.1
++test "xchacha20_hchacha20_draft_vector" {
++    let key: [u8; 32] = [0; 32]
++    for i in 0u64..32 { key[i] = i.to_u8() }
++    let nonce: [u8; 16] = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0, 0x31, 0x41, 0x59, 0x27]
++    let subkey: [u8; 32] = [0; 32]
++    xcc_hchacha20(key, nonce, mut subkey)
++    assert std.enc.hex_str(subkey) == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"
++}
++
++// https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha-03#appendix-A.3.1
++test "xchacha20_poly1305_draft_aead_vector" {
++    let plain = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
++    let want = std.text.from_hex("bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52ec0875924c1c7987947deafd8780acf49") ?? []
++    let sealed: [u8; 130] = [0; 130]
++    xchacha20_poly1305_seal_into(xcct_key(), xcct_nonce(), XCCT_AAD, plain, mut sealed)?
++    assert std.bytes.eq(sealed, want.view_of())
++    let out: [u8; 114] = [0; 114]
++    xchacha20_poly1305_open_into(xcct_key(), xcct_nonce(), XCCT_AAD, want.view_of(), mut out)?
++    assert std.bytes.eq(out, plain)
++}
++
++test "xchacha20_poly1305_exact_slices_at_boundaries" {
++    let plain: [u8; 193] = [0; 193]
++    for i in 0u64..193 { plain[i] = (1 + i).to_u8() }
++    // Independent tags from Go's golang.org/x/crypto/chacha20poly1305.NewX.
++    let cases: [(u64, str); 7] = [
++        (0, "f8b1f5051e0f20508c9ec1dfb2573b18"), (1, "d10a1eccff82750943de30f944b2aa66"),
++        (63, "5cfcbf7190065fb10f200423ef9e30e3"), (64, "d2f90daebfdf15b0a57704fde285cd30"),
++        (65, "c67412c97b2d6a526ac43cd486fa98f7"), (192, "bc71ce63d554451fd78758a3dce079c6"),
++        (193, "18552fe79053ad034de218d7f1f4db8a"),
++    ]
++    for (n, tag_hex) in cases {
++        let nonce = xcct_nonce()
++        nonce[23] = n.to_u8()
++        let sealed: [u8; 211] = [0xa5; 211]
++        let end = n + 17
++        xchacha20_poly1305_seal_into(xcct_key(), nonce, XCCT_AAD, plain[0..n], mut sealed[1..end])?
++        assert std.enc.hex_str(sealed[n + 1..end]) == tag_hex
++        assert sealed[0] == 0xa5 && sealed[end] == 0xa5
++
++        let out: [u8; 195] = [0xa5; 195]
++        xchacha20_poly1305_open_into(xcct_key(), nonce, XCCT_AAD, sealed[1..end], mut out[1..n + 1])?
++        assert std.bytes.eq(out[1..n + 1], plain[0..n])
++        assert out[0] == 0xa5 && out[n + 1] == 0xa5
++    }
++}
++
++priv fn xcct_rejects_and_wipes(nonce: [u8; 24], aad: [u8], sealed: [u8; 209]) {
++    let out: [u8; 195] = [0xa5; 195]
++    let rejected = try {
++        xchacha20_poly1305_open_into(xcct_key(), nonce, aad, sealed, mut out[1..194])?
++        false
++    } catch { AeadOpenError.BadTag => true, AeadOpenError.InputTooLong => false }
++    assert rejected
++    assert std.bytes.eq(out[1..194], [0u8; 193])
++    assert out[0] == 0xa5 && out[194] == 0xa5
++}
++
++test "xchacha20_poly1305_rejects_tampering_and_wipes_destination" {
++    let nonce = xcct_nonce()
++    let sealed: [u8; 209] = [0; 209]
++    xchacha20_poly1305_seal_into(xcct_key(), nonce, XCCT_AAD, [0x5bu8; 193], mut sealed)?
++    let changed: [u8; 209] = sealed
++    changed[0] = changed[0] ^ 1u8
++    xcct_rejects_and_wipes(nonce, XCCT_AAD, changed)
++    changed[0] = sealed[0]
++    changed[208] = changed[208] ^ 1u8
++    xcct_rejects_and_wipes(nonce, XCCT_AAD, changed)
++    let changed_aad: [u8; 12] = XCCT_AAD
++    changed_aad[0] = changed_aad[0] ^ 1u8
++    xcct_rejects_and_wipes(nonce, changed_aad, sealed)
++    let changed_nonce: [u8; 24] = nonce
++    changed_nonce[15] = changed_nonce[15] ^ 1u8
++    xcct_rejects_and_wipes(changed_nonce, XCCT_AAD, sealed)
++    changed_nonce[15] = nonce[15]
++    changed_nonce[23] = changed_nonce[23] ^ 1u8
++    xcct_rejects_and_wipes(changed_nonce, XCCT_AAD, sealed)
++}
