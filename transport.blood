@@ -1,0 +1,170 @@
+namespace veilnet
+
+priv const TRANSPORT_HEADER_LEN: u64 = 16
+priv const TRANSPORT_OVERHEAD: u64 = TRANSPORT_HEADER_LEN + std.crypto.AEAD_TAG_LEN
+priv const TRANSPORT_MAX_DATAGRAM: u64 = 65527 // UDP payload limit without IPv6 jumbograms.
+priv const TRANSPORT_MAX_PADDED: u64 = (TRANSPORT_MAX_DATAGRAM - TRANSPORT_OVERHEAD) & ~15u64
+priv const TRANSPORT_REJECT_NS: u64 = 180000000000
+priv const TRANSPORT_REJECT_COUNTER: u64 = std.u64.MAX - 8192
+priv const TRANSPORT_REPLAY_BLOCKS: u64 = 128
+priv const TRANSPORT_REPLAY_WINDOW: u64 = (TRANSPORT_REPLAY_BLOCKS - 1) * 64
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolError { Invalid, Rejected, Expired, Buffer }
+
+pub struct Session {
+    local_index: u32,
+    remote_index: u32,
+    send_key: [u8; 32],
+    receive_key: [u8; 32],
+    created_ns: u64 = 0,
+    priv send_counter: u64 = 0,
+    priv receive_counter: u64 = 0,
+    priv receive_bits: [u64; 128] = [0; 128],
+    priv wiped: bool = false,
+}
+
+pub fn Session.wipe(mut s: Session) {
+    std.mem.volatile_zero(mut s.send_key)
+    std.mem.volatile_zero(mut s.receive_key)
+    s.wiped = true
+}
+
+pub fn Prefix.contains(prefix: Prefix, ip: std.sys.IpAddr) -> bool {
+    let n = prefix.length
+    match (prefix.ip, ip) {
+        (.V4(net), .V4(host)) => n == 0 || (n <= 32 && (net.addr ^ host.addr) >> (32u8 - n) == 0),
+        (.V6(net), .V6(host)) => {
+            if n == 0 { return true }
+            if n <= 64 { return (net.hi ^ host.hi) >> (64u8 - n) == 0 }
+            n <= 128 && net.hi == host.hi && (net.lo ^ host.lo) >> (128u8 - n) == 0
+        },
+        _ => false,
+    }
+}
+
+/// Seals one complete IP packet or an empty keepalive. Time is monotonic nanoseconds.
+pub fn seal_ip(mut session: Session, peer: Peer, ip: [u8], mut out: [u8], now_ns: u64) -> u64 fails { ProtocolError } {
+    if transport_expired(session, now_ns) || session.send_counter >= TRANSPORT_REJECT_COUNTER { fail .Expired }
+    if ip.len() > TRANSPORT_MAX_PADDED { fail .Invalid }
+    if ip.len() != 0 {
+        let (length, destination) = transport_inner(ip, false)?
+        if length != ip.len() { fail .Invalid }
+        if !transport_allowed(peer, destination) { fail .Rejected }
+    }
+    let padded = transport_padded(ip.len())
+    let written = padded + TRANSPORT_OVERHEAD
+    if out.len() < written { fail .Buffer }
+    let nonce = transport_nonce(session.send_counter)
+    // Reserve exactly once before invoking AEAD, even if sealing subsequently fails.
+    session.send_counter = session.send_counter + 1
+    if padded == ip.len() {
+        transport_seal(session.send_key, nonce, ip, mut out[TRANSPORT_HEADER_LEN..written])?
+    } else {
+        let plain = [0u8; 65488]
+        defer std.mem.volatile_zero(mut plain[..ip.len()])
+        for i in 0..ip.len() { plain[i] = ip[i] }
+        transport_seal(session.send_key, nonce, plain[..padded], mut out[TRANSPORT_HEADER_LEN..written])?
+    }
+    out[0] = 4
+    out[1] = 0
+    out[2] = 0
+    out[3] = 0
+    for i in 0..4u64 { out[4 + i] = ((session.remote_index >> (i.to_u32() * 8)) & 255).to_u8() }
+    for i in 0..8u64 { out[8 + i] = nonce[4 + i] }
+    written
+}
+
+/// Authenticates and opens one frame. Zero means an authenticated keepalive, not a drop.
+/// `out` must accommodate the padded plaintext; only the returned prefix belongs to the IP packet.
+pub fn open_ip(mut session: Session, peer: Peer, packet: [u8], mut out: [u8], now_ns: u64) -> u64 fails { ProtocolError } {
+    if packet.len() < TRANSPORT_OVERHEAD || packet.len() > TRANSPORT_MAX_DATAGRAM { fail .Invalid }
+    if std.bytes.load_u32_le(packet, 0) != 4 { fail .Invalid }
+    if std.bytes.load_u32_le(packet, 4) != session.local_index { fail .Rejected }
+    let counter = std.bytes.load_u64_le(packet, 8)
+    if transport_expired(session, now_ns) || counter >= TRANSPORT_REJECT_COUNTER { fail .Expired }
+    let padded = packet.len() - TRANSPORT_OVERHEAD
+    if out.len() < padded { fail .Buffer }
+    try {
+        std.crypto.chacha20_poly1305_open_into(session.receive_key, transport_nonce(counter), [], packet[TRANSPORT_HEADER_LEN..], mut out[..padded])?
+    } catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => { fail .Rejected },
+    }
+    errdefer std.mem.volatile_zero(mut out[..padded])
+    if padded == 0 {
+        transport_accept_counter(mut session, counter)?
+        return 0
+    }
+    let (length, source) = transport_inner(out[..padded], true)?
+    // A peer may cap the last padding block to its MTU.
+    if padded > transport_padded(length) { fail .Invalid }
+    for byte in out[length..padded] { if byte != 0 { fail .Invalid } }
+    if !transport_allowed(peer, source) { fail .Rejected }
+    transport_accept_counter(mut session, counter)?
+    length
+}
+
+priv fn transport_expired(s: Session, now_ns: u64) -> bool {
+    s.wiped || now_ns < s.created_ns || now_ns - s.created_ns >= TRANSPORT_REJECT_NS
+}
+
+priv fn transport_nonce(counter: u64) -> [u8; 12] {
+    let nonce = [0u8; 12]
+    for i in 0..8u64 { nonce[4 + i] = ((counter >> (i * 8)) & 255).to_u8() }
+    nonce
+}
+
+priv fn transport_seal(key: [u8; 32], nonce: [u8; 12], plain: [u8], mut out: [u8]) fails { ProtocolError } {
+    try { std.crypto.chacha20_poly1305_seal_into(key, nonce, [], plain, mut out)? } catch {
+        std.crypto.AeadSealError.InputTooLong => { fail .Invalid },
+    }
+}
+
+priv fn transport_padded(len: u64) -> u64 { (len + 15) & ~15u64 }
+
+priv fn transport_allowed(peer: Peer, ip: std.sys.IpAddr) -> bool {
+    for prefix in peer.allowed_ips { if prefix.contains(ip) { return true } }
+    false
+}
+
+priv fn transport_inner(ip: [u8], source: bool) -> (u64, std.sys.IpAddr) fails { ProtocolError } {
+    if ip.len() == 0 { fail .Invalid }
+    let version = ip[0] >> 4
+    if version == 4 {
+        if ip.len() < 20 { fail .Invalid }
+        let header_len = (ip[0] & 15).to_u64() * 4
+        let length = std.bytes.load_u16_be(ip, 2).to_u64()
+        if header_len < 20 || length < header_len || length > ip.len() { fail .Invalid }
+        let at: u64 = if source { 12 } else { 16 }
+        let addr = std.bytes.load_u32_be(ip, at)
+        return (length, .V4(std.sys.Ipv4Addr { addr }))
+    }
+    if version == 6 {
+        if ip.len() < 40 { fail .Invalid }
+        let length = 40 + std.bytes.load_u16_be(ip, 4).to_u64()
+        if length > ip.len() { fail .Invalid }
+        let at: u64 = if source { 8 } else { 24 }
+        let hi = std.bytes.load_u64_be(ip, at)
+        let lo = std.bytes.load_u64_be(ip, at + 8)
+        return (length, .V6(std.sys.Ipv6Addr { hi, lo }))
+    }
+    fail .Invalid
+}
+
+priv fn transport_accept_counter(mut session: Session, counter: u64) fails { ProtocolError } {
+    let top = session.receive_counter
+    let block = counter >> 6
+    let slot = block % TRANSPORT_REPLAY_BLOCKS
+    let bit = 1u64 << (counter & 63)
+    if counter > top {
+        let old_block = top >> 6
+        let crossed = block - old_block
+        // Slots for newly covered blocks must not retain bits from the preceding rotation.
+        let clear = if crossed > TRANSPORT_REPLAY_BLOCKS { TRANSPORT_REPLAY_BLOCKS } else { crossed }
+        for i in 0..clear { session.receive_bits[(block - i) % TRANSPORT_REPLAY_BLOCKS] = 0 }
+        session.receive_counter = counter
+    } else if top - counter > TRANSPORT_REPLAY_WINDOW || session.receive_bits[slot] & bit != 0 {
+        fail .Rejected
+    }
+    session.receive_bits[slot] = session.receive_bits[slot] | bit
+}

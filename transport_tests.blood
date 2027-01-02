@@ -1,0 +1,245 @@
+namespace veilnet
+
+priv const TRANSPORT_TEST_NOW: u64 = 3000000000
+priv const TRANSPORT_TEST_REJECT: u64 = 18446744073709543423
+priv const TRANSPORT_TEST_OUT4: [u8; 20] = [0x45, 0, 0, 20, 0, 1, 0, 0, 64, 253, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]
+priv const TRANSPORT_TEST_IN4: [u8; 20] = [0x45, 0, 0, 20, 0, 1, 0, 0, 64, 253, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1]
+priv const TRANSPORT_TEST_IP6: [u8; 41] = [0x60, 0, 0, 0, 0, 1, 253, 64,
+    0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0xaa]
+
+priv const TRANSPORT_TEST_VECTORS: [(str, str, str, str); 2] = [
+    (
+        "c5f330b6dc92c8bd4124800733b33cd9d7e5dd2ac8c782e1b558f9b2b60804d8",
+        "df0e53eac779a4c1ab023907c8dda549efdbf8ca9a4ce931ba1d27a2a8be73f9",
+        "04000000efcdab90000000000000000021a4b192633943485202455f12aa137ac9bb7114567b87e2f273bfd19be4dd284f496f09a0aa9ced46c05ef2d1ba1562",
+        "0400000078563412000000000000000028bd1474d32c05003a5ce161bcdb9ef27d0b09a6f00cd3b1bb9423b5e56201b1ff510a153acc127b712b4ba2c034c31d",
+    ), (
+        "248a29611829aaf7ee8bc8e87df805c1019f08f82d80eb79b7625821ba0a1317",
+        "848308e622b3e15e5ebc5312111efc31082e86c85e9ee93fe8c5aa7f972cc9c3",
+        "04000000efcdab9000000000000000009f8f7aafabac8d3f8567fdb71976d951429172af787038c769a902c057ea11f52b7688dccda841cd37d39c35be0b8f54",
+        "040000007856341200000000000000002a3c118a754d383d4c85d8edb9c5a2a1720a56725e7b265c38f937607accb7a60504f4cd794633a9f11774b27f8e56f1",
+    ),
+]
+
+priv fn transport_test_profile() -> Profile fails { ConfigError } {
+    parse_profile(b"[Interface]\nPrivateKey= AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress=10.0.0.1/32\n[Peer]\nPublicKey= WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns=\nEndpoint=192.0.2.1:51820\nAllowedIPs=10.0.0.2/32,2001:db8::2/128\n")?
+}
+
+priv fn transport_test_session() -> Session {
+    Session { local_index: 0x12345678, remote_index: 0x90abcdef, send_key: [12u8; 32], receive_key: [34u8; 32] }
+}
+
+priv fn transport_test_open_error(mut session: Session, peer: Peer, packet: [u8], mut out: [u8], now: u64) -> Option<ProtocolError> {
+    try { let _ = open_ip(mut session, peer, packet, mut out, now)?; .None } catch { e => .Some(e) }
+}
+
+priv fn transport_test_seal_error(mut session: Session, peer: Peer, ip: [u8], mut out: [u8], now: u64) -> Option<ProtocolError> {
+    try { let _ = seal_ip(mut session, peer, ip, mut out, now)?; .None } catch { e => .Some(e) }
+}
+
+priv fn transport_test_frame(key: [u8; 32], counter: u64, plain: [u8], mut out: [u8]) -> u64 fails { std.crypto.AeadSealError } {
+    let header: [u8; 8] = [4, 0, 0, 0, 0x78, 0x56, 0x34, 0x12]
+    let nonce = [0u8; 12]
+    for i in 0..8u64 {
+        out[i] = header[i]
+        let b = ((counter >> (i * 8)) & 255).to_u8()
+        out[i + 8] = b
+        nonce[i + 4] = b
+    }
+    let written = plain.len() + 32
+    std.crypto.chacha20_poly1305_seal_into(key, nonce, [], plain, mut out[16..written])?
+    written
+}
+
+test "transport_independent_ipv4_vectors_with_and_without_psk" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    for vector in TRANSPORT_TEST_VECTORS {
+        let send = std.enc.hex_decode_vec(vector.0)?
+        let receive = std.enc.hex_decode_vec(vector.1)?
+        let want = std.enc.hex_decode_vec(vector.2)?
+        let inbound = std.enc.hex_decode_vec(vector.3)?
+        let send_key = [0u8; 32]
+        let receive_key = [0u8; 32]
+        for i in 0..32u64 { send_key[i] = send[i]; receive_key[i] = receive[i] }
+        let session = Session { local_index: 0x12345678, remote_index: 0x90abcdef, send_key, receive_key }
+        defer Session.wipe(mut session)
+        let frame = [0u8; 64]
+        let seen = [0u8; 32]
+        let n = seal_ip(mut session, profile.peer, TRANSPORT_TEST_OUT4, mut frame, TRANSPORT_TEST_NOW)?
+        assert std.bytes.eq(frame[..n], want.view_of())
+        let m = open_ip(mut session, profile.peer, inbound.view_of(), mut seen, TRANSPORT_TEST_NOW)?
+        assert std.bytes.eq(seen[..m], TRANSPORT_TEST_IN4)
+    }
+}
+
+test "transport_reordering_stale_replay_and_forged_high_counter" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    let session = transport_test_session()
+    defer Session.wipe(mut session)
+    let key = [34u8; 32]
+    let frame = [0u8; 64]
+    let seen = [0u8; 32]
+    let n = transport_test_frame(key, 8200, TRANSPORT_TEST_IN4, mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Rejected)
+    let n = transport_test_frame(key, 74, TRANSPORT_TEST_IN4, mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+    let n = transport_test_frame(key, 72, TRANSPORT_TEST_IN4, mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+    let n = transport_test_frame(key, 73, TRANSPORT_TEST_IN4, mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+    let n = transport_test_frame(key, 71, TRANSPORT_TEST_IN4, mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Rejected)
+    let n = transport_test_frame(key, 80000, TRANSPORT_TEST_IN4, mut frame)?
+    frame[n - 1] = frame[n - 1] ^ 1
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Rejected)
+    let n = transport_test_frame(key, 8201, TRANSPORT_TEST_IN4, mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+    let n = transport_test_frame(key, 16392, TRANSPORT_TEST_IN4, mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+    let n = transport_test_frame(key, 8264, TRANSPORT_TEST_IN4, mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+}
+
+test "transport_applies_destination_and_authenticated_source_policy" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    let session = transport_test_session()
+    defer Session.wipe(mut session)
+    let frame = [0u8; 64]
+    let seen = [0u8; 32]
+    assert transport_test_seal_error(mut session, profile.peer, TRANSPORT_TEST_IN4, mut frame, TRANSPORT_TEST_NOW) is .Some(.Rejected)
+    let n = seal_ip(mut session, profile.peer, TRANSPORT_TEST_OUT4, mut frame, TRANSPORT_TEST_NOW)?
+    assert n == 64 && std.bytes.eq(frame[8..16], [0u8; 8])
+    let n = transport_test_frame([34u8; 32], 20000, TRANSPORT_TEST_OUT4, mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Rejected)
+    assert std.bytes.eq(seen, [0u8; 32])
+    let n = transport_test_frame([34u8; 32], 0, TRANSPORT_TEST_IN4, mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+}
+
+test "transport_ipv6_and_mtu_capped_zero_padding" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    let session = transport_test_session()
+    defer Session.wipe(mut session)
+    let frame = [0u8; 80]
+    let plain = [0u8; 48]
+    let seen = [0u8; 48]
+    assert seal_ip(mut session, profile.peer, TRANSPORT_TEST_IP6, mut frame, TRANSPORT_TEST_NOW)? == 80
+    for i in 0..41u64 { plain[i] = TRANSPORT_TEST_IP6[i] }
+    let n = transport_test_frame([34u8; 32], 0, plain[..43], mut frame)?
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 41
+    assert std.bytes.eq(seen[..41], TRANSPORT_TEST_IP6)
+    plain[5] = 2
+    let n = transport_test_frame([34u8; 32], 1, plain[..41], mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+}
+
+test "transport_rejects_malformed_ip_lengths_and_padding" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    let session = transport_test_session()
+    defer Session.wipe(mut session)
+    let frame = [0u8; 80]
+    let seen = [0u8; 48]
+    let plain = [0u8; 48]
+    for i in 0..20u64 { plain[i] = TRANSPORT_TEST_IN4[i] }
+    let n = transport_test_frame([34u8; 32], 0, plain[..19], mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+    let n = transport_test_frame([34u8; 32], 1, plain[..36], mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+    plain[20] = 1
+    let n = transport_test_frame([34u8; 32], 2, plain[..32], mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+    plain[0] = 0x46
+    let n = transport_test_frame([34u8; 32], 3, plain[..20], mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+    assert transport_test_seal_error(mut session, profile.peer, TRANSPORT_TEST_OUT4[..19], mut frame, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+}
+
+test "transport_keepalive_authentication_receiver_index_and_truncated_frames" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    let session = transport_test_session()
+    defer Session.wipe(mut session)
+    let frame = [0u8; 32]
+    let seen = [0u8; 1]
+    assert seal_ip(mut session, profile.peer, [], mut frame, TRANSPORT_TEST_NOW)? == 32
+    assert std.bytes.eq(frame[..16], [4u8, 0, 0, 0, 0xef, 0xcd, 0xab, 0x90, 0, 0, 0, 0, 0, 0, 0, 0])
+    let n = transport_test_frame([34u8; 32], 0, [], mut frame)?
+    for i in 0..n {
+        assert transport_test_open_error(mut session, profile.peer, frame[..i], mut seen, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+    }
+    frame[1] = 1
+    assert transport_test_open_error(mut session, profile.peer, frame, mut seen, TRANSPORT_TEST_NOW) is .Some(.Invalid)
+    frame[1] = 0
+    frame[4] = 0
+    assert transport_test_open_error(mut session, profile.peer, frame, mut seen, TRANSPORT_TEST_NOW) is .Some(.Rejected)
+    frame[4] = 0x78
+    frame[31] = frame[31] ^ 1
+    assert transport_test_open_error(mut session, profile.peer, frame, mut seen, TRANSPORT_TEST_NOW) is .Some(.Rejected)
+    frame[31] = frame[31] ^ 1
+    assert open_ip(mut session, profile.peer, frame, mut seen, TRANSPORT_TEST_NOW)? == 0
+    assert transport_test_open_error(mut session, profile.peer, frame, mut seen, TRANSPORT_TEST_NOW) is .Some(.Rejected)
+}
+
+test "transport_buffers_preserve_valid_send_and_receive_attempts" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    let session = transport_test_session()
+    defer Session.wipe(mut session)
+    let frame = [0x55u8; 64]
+    let seen = [0x55u8; 32]
+    assert transport_test_seal_error(mut session, profile.peer, TRANSPORT_TEST_OUT4, mut frame[..63], TRANSPORT_TEST_NOW) is .Some(.Buffer)
+    assert std.bytes.eq(frame, [0x55u8; 64])
+    let n = seal_ip(mut session, profile.peer, TRANSPORT_TEST_OUT4, mut frame, TRANSPORT_TEST_NOW)?
+    assert n == 64 && std.bytes.eq(frame[8..16], [0u8; 8])
+    let n = transport_test_frame([34u8; 32], 0, TRANSPORT_TEST_IN4, mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame[..n], mut seen[..19], TRANSPORT_TEST_NOW) is .Some(.Buffer)
+    assert std.bytes.eq(seen, [0x55u8; 32])
+    assert open_ip(mut session, profile.peer, frame[..n], mut seen, TRANSPORT_TEST_NOW)? == 20
+}
+
+test "transport_rejects_exhausted_or_expired_sessions_and_wipes_keys" {
+    let profile = transport_test_profile()?
+    defer Profile.release(move profile)
+    let session = transport_test_session()
+    let frame = [0u8; 32]
+    let seen = [0u8; 1]
+    session.created_ns = TRANSPORT_TEST_NOW
+    let expiry = TRANSPORT_TEST_NOW + 180000000000
+    assert transport_test_seal_error(mut session, profile.peer, [], mut frame, expiry) is .Some(.Expired)
+    session.send_counter = TRANSPORT_TEST_REJECT - 1
+    assert seal_ip(mut session, profile.peer, [], mut frame, expiry - 1)? == 32
+    assert std.bytes.eq(frame[8..16], [0xfeu8, 0xdf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    assert transport_test_seal_error(mut session, profile.peer, [], mut frame, expiry - 1) is .Some(.Expired)
+    let _ = transport_test_frame([34u8; 32], TRANSPORT_TEST_REJECT, [], mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame, mut seen, expiry - 1) is .Some(.Expired)
+    let _ = transport_test_frame([34u8; 32], TRANSPORT_TEST_REJECT - 1, [], mut frame)?
+    assert transport_test_open_error(mut session, profile.peer, frame, mut seen, expiry) is .Some(.Expired)
+    assert open_ip(mut session, profile.peer, frame, mut seen, expiry - 1)? == 0
+    Session.wipe(mut session)
+    assert std.bytes.eq(session.send_key, [0u8; 32]) && std.bytes.eq(session.receive_key, [0u8; 32])
+    assert transport_test_open_error(mut session, profile.peer, frame, mut seen, expiry - 1) is .Some(.Expired)
+}
+
+test "transport_prefix_matches_network_bits_across_families" {
+    let v4 = std.sys.IpAddr.parse_bytes(b"10.0.0.131")?
+    let middle = std.sys.IpAddr.parse_bytes(b"10.0.0.150")?
+    let other = std.sys.IpAddr.parse_bytes(b"10.0.0.63")?
+    let start = std.sys.IpAddr.parse_bytes(b"2001:db8::8ac1:2345:0:0")?
+    let same = std.sys.IpAddr.parse_bytes(b"2001:db8::8adf:abcd:0:1")?
+    let outside = std.sys.IpAddr.parse_bytes(b"2001:db8::8ae0:0:0:0")?
+    let v4_prefix = Prefix { ip: v4, length: 25 }
+    let v6_prefix = Prefix { ip: start, length: 75 }
+    let v6_any = Prefix { ip: start, length: 0 }
+    let v6_host = Prefix { ip: start, length: 128 }
+    assert v4_prefix.contains(middle) && !v4_prefix.contains(other) && !v4_prefix.contains(start)
+    assert v6_prefix.contains(same) && !v6_prefix.contains(outside) && !v6_prefix.contains(v4)
+    assert v6_any.contains(outside) && !v6_any.contains(v4)
+    assert v6_host.contains(start) && !v6_host.contains(same)
+}
