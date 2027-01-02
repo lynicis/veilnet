@@ -1,0 +1,99 @@
+namespace veilnet
+
+priv fn start_request(options: Up) -> Request fails { ControlError } {
+    let name = if options.is_transient() {
+        let base = std.path.file_name(options.target) ?? ""
+        if base.ends_with(".conf") { base[0..base.len() - 5].clone() } else { base }
+    } else { options.target.clone() }
+    control_check_profile(name)?
+    .Up { profile: name, timeout: options.timeout, kill_switch: options.kill_switch, allow_lan: options.allow_lan }
+}
+
+priv fn connect_profile(options: Up, move bytes: std.bytes.Bytes) -> u8
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, std.os.Errno, ControlError } {
+    defer bytes.zeroize()
+    match try parse_profile(bytes) {
+        .Err(error) => {
+            std.sys.Stdio.eprintln("veilnet: configuration line ${error.line}: ${error.reason} (${error.field})")
+            return CliExit.Usage.code()
+        },
+        .Ok(profile) => Profile.release(move profile),
+    }
+    let request = start_request(options)?
+    let fd = connect_service()?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, encode_request(request)?)?
+    let admitted = read_reply(fd, 5)?
+    if admitted != 0 { return admitted }
+    if options.foreground {
+        let signals = std.sys.Signals.open([.Int])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        send_frame(fd, bytes)?
+        bytes.zeroize()
+        let response = read_reply(fd, options.timeout)?
+        if response != 0 { return response }
+        return wait_foreground(fd, signals)?
+    }
+    send_frame(fd, bytes)?
+    bytes.zeroize()
+    read_reply(fd, options.timeout)?
+}
+
+// The service closes this exact connection when its session ends. A late Ctrl+C
+// must never stop a newer session, even if it has the same profile name.
+priv fn wait_foreground(fd: std.os.Fd, signals: std.sys.SignalWatcher) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.os.Errno } {
+    let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    loop {
+        if std.sys.Signals.wait(signals, .Some(100000000))? is .Some(.Int) {
+            std.os.write_all(fd, [1])?
+            return read_reply(fd, 5)?
+        }
+        if std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? > 0 { return read_reply(fd, 5)? }
+    }
+}
+
+priv fn read_reply(fd: std.os.Fd, timeout: u64) -> u8 needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let start = std.sys.Clock.now()
+    let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    while std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 1000)? == 0 {
+        if (std.sys.Clock.now() - start) / SECOND_NS > timeout { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+    }
+    let reply = [0u8; 1]
+    receive_exact(fd, mut reply)?
+    if reply[0] > 5 { fail std.os.Errno { code: std.os.EINVAL } }
+    reply[0]
+}
+
+priv fn read_status(fd: std.os.Fd) -> Status
+    needs { std.os.Libc, std.sys.Clock }
+    fails { std.os.Errno, std.json.Bad, std.Malformed } {
+    let buf = [0u8; 2048]
+    let n = receive_frame(fd, mut buf)?
+    std.json.decode<Status>(std.text.from_utf8_slice(buf[0..n])?)?
+}
+
+priv fn current_status() -> Status
+    needs { std.os.Libc, std.sys.Clock }
+    fails { std.os.Errno, ControlError, std.json.Bad, std.Malformed } {
+    let fd = connect_service()?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, encode_request(.Status)?)?
+    if read_reply(fd, 5)? != 0 { fail std.os.Errno { code: std.os.EACCES } }
+    read_status(fd)?
+}
+
+priv fn manage(request: Request, json: bool) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio }
+    fails { std.os.Errno, ControlError, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let encoded = encode_request(request)?
+    let fd = connect_service()?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, encoded)?
+    let code = read_reply(fd, 5)?
+    if code == 0 && request is .Status {
+        let status = read_status(fd)?
+        std.sys.Stdio.write_out(render_status(status, json))?
+    }
+    code
+}

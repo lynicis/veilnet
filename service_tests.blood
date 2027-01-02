@@ -1,0 +1,67 @@
+namespace veilnet
+
+priv fn split_config(route: str) -> str {
+    "[Interface]\nPrivateKey=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress=10.0.0.1/32\n[Peer]\nPublicKey=WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns=\nEndpoint=192.0.2.1:51820\nAllowedIPs=$route\n"
+}
+
+test "service_split_refuses_recursive_endpoint" {
+    let .Up(options) = parse_command(["up", "home"])? else { assert false; return }
+    let endpoint = std.sys.SocketAddr.parse("192.0.2.1:51820")?
+    let good = parse_profile(split_config("10.0.0.2/32"))?
+    defer Profile.release(move good)
+    validate_split(good, endpoint, options)?
+    let .Up(protected) = parse_command(["up", "home", "--kill-switch"])? else { assert false; return }
+    assert (try validate_split(good, endpoint, protected)).is_err()
+    for route in ["192.0.2.0/24", "0.0.0.0/0", "::/0", "2001:db8::/64"] {
+        let profile = parse_profile(split_config(route))?
+        defer Profile.release(move profile)
+        assert (try validate_split(profile, endpoint, options)).is_err()
+    }
+}
+
+test "service_partial_control_frame_does_not_hold_the_packet_loop" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (client, handle) = std.os.unix_pair()?
+        defer std.os.close_quiet(move client)
+        let control = ControlState.new()
+        defer ControlState.close(move control)
+        let reader = ControlReader {}
+        defer close_reader(mut reader)
+        start_reader(mut reader, move handle, 0)?
+        let uid = std.os.unix_peer(client)?.uid()
+        let caller = Identity.from_peer_credentials(uid, uid == 0)
+        let request = Request.Up { profile: "home", timeout: 15, kill_switch: false, allow_lan: false }
+        let _ = control.admit(.Some(caller), request)?
+        let frame = encode_request(request)?
+        std.os.write_all(client, frame.view_of()[..2])?
+        assert !read_control(mut reader)?
+        std.os.write_all(client, frame.view_of()[2..])?
+        assert read_control(mut reader)?
+        let fd = std.os.from_raw(reader.raw)
+        reader.raw = -1
+        defer std.os.close_quiet(move fd)
+        assert !handle_active(fd, reader.frame[..reader.used], control, Connection.disconnected())
+        // No configuration body was sent or required to receive the rejection.
+        assert read_reply(client, 1)? == 5
+    }
+}
+
+test "service_zero_deadline_no_udp_packet" {
+    provide { std.sys.Host } {
+        let profile = parse_profile(split_config("10.0.0.2/32"))?
+        defer Profile.release(move profile)
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let expired = try {
+            let session = authenticate(profile, fd, address, 0)?
+            session.wipe()
+            false
+        } catch {
+            ConnectError.Timeout => true,
+            _ => false,
+        }
+        assert expired
+        assert std.sys.Net.readable(fd)? == 0
+    }
+}

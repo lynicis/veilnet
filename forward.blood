@@ -1,0 +1,89 @@
+namespace veilnet
+
+priv fn poll_read(fd: std.os.Fd) -> std.os.PollFd {
+    std.os.PollFd { fd: fd.borrow().raw_fd(), events: std.os.POLLIN, revents: 0 }
+}
+
+priv fn record_traffic(mut connection: Connection, id: SessionId, rx: u64, tx: u64) {
+    let _ = transition(mut connection, .Traffic { attempt: id.generation, rx_bytes: rx, tx_bytes: tx })
+}
+
+priv fn send_keepalive(fd: std.os.Fd, remote: std.sys.SocketAddr, mut session: Session, peer: Peer)
+    needs { std.sys.Net, std.sys.Clock } fails { ProtocolError, std.sys.IoError } {
+    let bytes = [0u8; 32]
+    let n = seal_ip(mut session, peer, [], mut bytes, std.sys.Clock.now())?
+    send_datagram(fd, remote, bytes[0..n])?
+}
+
+priv fn forward_packets(listener: std.os.Fd, client: std.os.Fd, control: ControlState, id: SessionId,
+    mut state: Connection, profile: Profile, socket: std.os.Fd, adapter: std.os.Fd,
+    destination: std.sys.SocketAddr, mut session: Session, mut stop_fd: Option<i32>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll }
+    fails { std.os.Errno, std.sys.IoError, ProtocolError, ConnectError } {
+    let poll = std.os.poll_batch_fd(listener.borrow(), std.os.POLLIN)
+    poll.items[1] = poll_read(client)
+    poll.items[2] = poll_read(socket)
+    poll.items[3] = poll_read(adapter)
+    poll.items[4].fd = -1
+    let reader = ControlReader {}
+    defer close_reader(mut reader)
+    let remote = destination
+    let frame = Vec.filled<u8>(65539, 0)
+    let encrypted = Vec.filled<u8>(65568, 0)
+    let incoming = std.bytes.Bytes.with_capacity(65535)
+    defer std.mem.volatile_zero(mut frame[0..65539])
+    let last_sent = std.sys.Clock.now()
+    let interval = (profile.peer.keepalive ?? 0).to_u64() * SECOND_NS
+    loop {
+        let _ = std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(5), 1000)?
+        stop_fd = manage_active(mut reader, mut poll, listener, control, state, std.sys.Clock.now())
+        if stop_fd.is_some() { return }
+        if poll.items[1].revents != 0 {
+            let signal = [0u8; 1]
+            let n = client.read(mut signal) ?? 0
+            if n == 1 && signal[0] == 1 { return }
+            // A detached controller is not a request to shut the tunnel down.
+            poll.items[1].fd = -1
+            let _ = transition(mut state, .ControllerLost { attempt: id.generation })
+        }
+        let now = std.sys.Clock.now()
+        if now - session.created_ns >= 120 * SECOND_NS {
+            let next = authenticate(profile, socket, remote, 15)?
+            session.wipe()
+            session = move next
+            send_keepalive(socket, remote, mut session, profile.peer)?
+            last_sent = std.sys.Clock.now()
+            let _ = transition(mut state, .Authenticated { attempt: id.generation, now: last_sent, reported_at: wall_seconds() })
+            continue
+        }
+        if interval != 0 && now - last_sent >= interval {
+            send_keepalive(socket, remote, mut session, profile.peer)?
+            last_sent = now
+        }
+        if poll.items[2].revents != 0 {
+            let from = receive_datagram(socket, mut incoming)?
+            let .Ok(n) = try open_ip(mut session, profile.peer, incoming, mut frame[4..65539], now) else { continue }
+            remote = from
+            record_traffic(mut state, id, incoming.len(), 0)
+            if n != 0 {
+                let end = 4 + n
+                if (try utun_prepare(mut frame[0..end])).is_err() { continue }
+                let written = std.os.Libc.write(adapter.borrow().raw_fd(), frame[0..end])?
+                if written.to_u64() != end { fail std.os.Errno { code: std.os.EIO } }
+            }
+        }
+        if poll.items[3].revents != 0 {
+            let size = adapter.read(mut frame[0..65539])?
+            if size == 0 { fail std.os.Errno { code: std.os.EIO } }
+            let .Ok(ip) = try utun_payload(frame[0..size]) else { continue }
+            let .Ok(n) = try seal_ip(mut session, profile.peer, ip, mut encrypted[0..65568], now) else { continue }
+            send_datagram(socket, remote, encrypted[0..n])?
+            last_sent = now
+            record_traffic(mut state, id, 0, n)
+        }
+    }
+}
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    std.num.max(0i64, std.sys.Clock.wall().ns).to_u64() / SECOND_NS
+}

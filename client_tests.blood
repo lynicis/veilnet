@@ -1,0 +1,20 @@
+namespace veilnet
+
+test "client_does_not_send_file_paths" {
+    let .Up(options) = parse_command(["up", "./private/home.conf", "--timeout", "20", "--foreground"])? else { assert false; return }
+    let request = start_request(options)?
+    let framed = encode_request(request)?
+    let decoded = decode_request(framed)?
+    assert decoded is .Up { profile, timeout, .. } && profile == "home" && timeout == 20
+}
+
+test "client_bad_profiles_do_not_contact_service" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.os.Libc, std.sys.Clock.Fixed, std.sys.Signals.Test } {
+        std.sys.write_text("bad.conf", "[Interface]\nPrivateKey=hidden-value\n")?
+        let .Up(options) = parse_command(["up", "./bad.conf", "--debug"])? else { assert false; return }
+        assert connect_profile(options, read_configuration("bad.conf")?)? == 2
+        let message = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert message.contains("line 2") && !message.contains("hidden-value")
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.is_empty()
+    }
+}

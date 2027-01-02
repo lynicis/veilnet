@@ -1,0 +1,195 @@
+namespace veilnet
+
+priv fn reply_status(fd: std.os.Fd, state: Connection) needs { std.os.Libc } fails { std.os.Errno } {
+    let json = std.json.encode(state.status())
+    std.os.write_all(fd, [0])?
+    send_frame(fd, json)?
+}
+
+priv fn control_exit(error: ControlError) -> u8 {
+    match error {
+        .Unauthenticated | .Unauthorized => 3,
+        .SessionConflict | .ProfileMismatch | .CleanupInProgress | .StaleSession => 5,
+        .GenerationExhausted => 1,
+        _ => 2,
+    }
+}
+
+priv fn serve_one(listener: std.os.Fd, control: ControlState)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, DarwinInterface }
+    fails { std.os.Errno } {
+    let client = std.os.unix_accept(listener)?
+    defer std.os.close_quiet(move client)
+    let (caller, request) = try { receive_request(client)? } catch {
+        std.os.Errno { code } => fail std.os.Errno { code },
+        error => { std.os.write_all(client, [control_exit(error)])?; return },
+    }
+    let permission = try { control.admit(.Some(caller), request)? } catch {
+        error => { std.os.write_all(client, [control_exit(error)])?; return },
+    }
+    match permission {
+        .Idle => std.os.write_all(client, [0])?,
+        .Inspect(.None) => reply_status(client, Connection.disconnected())?,
+        .Start(id) => {
+            let .Up { profile, timeout, kill_switch, allow_lan } = request else { fail std.os.Errno { code: std.os.EINVAL } }
+            let options = Up { target: profile.clone(), foreground: true, timeout, kill_switch, allow_lan, verbosity: .Normal }
+            // Grant exclusive ownership before the client transmits any secrets.
+            std.os.write_all(client, [0])?
+            let configuration = try { receive_configuration(client)? } catch {
+                ConfigError { .. } => { std.os.write_all(client, [2])?; return },
+                std.os.Errno { code } => fail std.os.Errno { code },
+            }
+            defer Profile.release(move configuration)
+            let stop_fd: Option<i32> = .None
+            let result = try {
+                serve_tunnel(listener, client, control, caller, id, options, configuration, mut stop_fd)?
+                0u8
+            } catch {
+                ConnectError.Timeout => 4u8,
+                ConnectError.InvalidKey | std.Malformed { .. } => 2u8,
+                _ => 1u8,
+            }
+            if stop_fd is .Some(raw) {
+                let fd = std.os.from_raw(raw)
+                defer std.os.close_quiet(move fd)
+                let _ = try std.os.write_all(fd, [result])
+            }
+            let _ = try std.os.write_all(client, [result])
+        },
+        _ => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
+// Never wait for a control frame in the packet loop. One bounded reader owns
+// the accepted fd until its response is sent or cleanup takes ownership.
+priv struct ControlReader {
+    raw: i32 = -1,
+    started: u64 = 0,
+    used: u64 = 0,
+    frame: [u8; 76] = [0; 76],
+}
+
+priv fn close_reader(mut reader: ControlReader) needs { std.os.Libc } {
+    if reader.raw >= 0 { std.os.close_quiet(std.os.from_raw(reader.raw)) }
+    reader.raw = -1
+}
+
+priv fn start_reader(mut reader: ControlReader, move handle: std.os.Fd, now: u64)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    errdefer std.os.close_quiet(move handle)
+    std.os.fcntl_nonblocking(handle.borrow().raw_fd(), true)?
+    reader.raw = std.os.into_raw(move handle)
+    reader.started = now
+    reader.used = 0
+}
+
+priv fn read_control(mut reader: ControlReader) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let offset = reader.used
+    let n = std.os.Libc.read(reader.raw, mut reader.frame[offset..CONTROL_MAX_FRAME])?
+    if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+    reader.used += n.to_u64()
+    if reader.used < CONTROL_HEADER { return false }
+    let end = CONTROL_HEADER + reader.frame[2].to_u64()
+    end > CONTROL_MAX_FRAME || reader.used >= end
+}
+
+priv fn manage_active(mut reader: ControlReader, mut batch: std.os.PollBatch, listener: std.os.Fd,
+    control: ControlState, state: Connection, now: u64) -> Option<i32> needs { std.os.Libc } {
+    if reader.raw < 0 {
+        if batch.items[0].revents == 0 { return .None }
+        let .Ok(fd) = try std.os.unix_accept(listener) else { return .None }
+        if (try start_reader(mut reader, move fd, now)).is_err() { return .None }
+        batch.items[0].fd = -1
+        batch.items[4] = std.os.PollFd { fd: reader.raw, events: std.os.POLLIN, revents: 0 }
+        return .None
+    }
+    let expired = now - reader.started >= 2 * SECOND_NS
+    if !expired && batch.items[4].revents == 0 { return .None }
+    let done = !expired && (read_control(mut reader) ?? true)
+    if !expired && !done { return .None }
+    batch.items[0].fd = listener.borrow().raw_fd()
+    batch.items[4].fd = -1
+    let handle = std.os.from_raw(reader.raw)
+    reader.raw = -1
+    if !expired && handle_active(handle, reader.frame[0..reader.used], control, state) {
+        return .Some(std.os.into_raw(move handle))
+    }
+    std.os.close_quiet(move handle)
+    .None
+}
+
+priv fn handle_active(handle: std.os.Fd, frame: [u8], control: ControlState, state: Connection)
+    -> bool needs { std.os.Libc } {
+    let .Ok(peer) = try std.os.unix_peer(handle) else { return false }
+    let uid = peer.uid()
+    let caller = Identity.from_peer_credentials(uid, uid == 0)
+    let (_, admission) = try { control.admit_frame(.Some(caller), frame)? } catch {
+        error => { let _ = try std.os.write_all(handle, [control_exit(error)]); return false },
+    }
+    if admission is .Inspect(_) { let _ = try reply_status(handle, state) }
+    admission is .Stop(_)
+}
+
+priv fn resolve_peer(endpoint: Endpoint) -> std.sys.SocketAddr
+    needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
+    match endpoint {
+        .Literal(addr) => addr,
+        .Hostname { host, port } => {
+            let ips = std.sys.Dns.resolve(host)?
+            if ips.is_empty() { fail std.Malformed { at: 0 } }
+            std.sys.SocketAddr.parse_ip(ips[0], port)?
+        },
+    }
+}
+
+// Reject any operation the adapter cannot enforce before making the first change.
+priv fn validate_split(profile: Profile, remote: std.sys.SocketAddr, options: Up) fails { std.Malformed } {
+    if options.kill_switch || options.allow_lan || !profile.dns.is_empty() { fail std.Malformed { at: 0 } }
+    for address in profile.addresses {
+        if !(address.ip is .V4(_)) || address.ip == remote.ip() { fail std.Malformed { at: 0 } }
+    }
+    for route in profile.peer.allowed_ips {
+        if !(route.ip is .V4(_)) || route.length == 0 || route.contains(remote.ip()) {
+            fail std.Malformed { at: 0 }
+        }
+    }
+}
+
+priv fn serve_tunnel(listener: std.os.Fd, client: std.os.Fd, control: ControlState, caller: Identity,
+    id: SessionId, options: Up, profile: Profile, mut stop_fd: Option<i32>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, DarwinInterface }
+    fails { std.os.Errno, std.sys.IoError, std.sys.DnsError, std.Malformed, ProtocolError, ConnectError } {
+    let attempt = id.generation
+    let state = Connection.disconnected()
+    let remote = resolve_peer(profile.peer.endpoint)?
+    validate_split(profile, remote, options)?
+    let now = std.sys.Clock.now()
+    let _ = transition(mut state, .Begin { attempt, owner: caller.uid.to_u64(), now, options: options.clone() })
+    let _ = transition(mut state, .EndpointResolved { attempt, now, ready: true })
+    let _ = transition(mut state, .Applied { attempt, now, change: .Protection, outcome: .Unchanged })
+    let port = profile.listen_port ?? 0
+    let local = if remote.is_v4() { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.unspecified_v6(port) }
+    let socket = std.sys.bind_udp(local)?
+    defer std.sys.Net.close_quiet(move socket)
+    let _ = transition(mut state, .Applied { attempt, now: std.sys.Clock.now(), change: .Transport, outcome: .Applied })
+    let adapter = open_utun()?
+    defer std.os.close_quiet(move adapter)
+    let actions = transition(mut state, .Applied { attempt, now: std.sys.Clock.now(), change: .Adapter, outcome: .Applied })
+    if actions.is_empty() || !(actions[0] is .StartHandshake(_)) { fail ConnectError.Timeout }
+    let session = authenticate(profile, socket, remote, options.timeout)?
+    defer session.wipe()
+    let _ = transition(mut state, .Authenticated { attempt, now: std.sys.Clock.now(), reported_at: wall_seconds() })
+    if !(state.status().phase is .Starting) { fail ConnectError.Timeout }
+    send_keepalive(socket, remote, mut session, profile.peer)?
+    for address in profile.addresses {
+        if address.ip is .V4(ip) { configure_utun_v4(adapter, ip.bits(), profile.mtu ?? 1420)? }
+    }
+    for route in profile.peer.allowed_ips {
+        if route.ip is .V4(ip) { add_utun_route(adapter, ip.bits(), route.length)? }
+    }
+    let _ = transition(mut state, .Applied { attempt, now: std.sys.Clock.now(), change: .Routes, outcome: .Applied })
+    let active = transition(mut state, .Applied { attempt, now: std.sys.Clock.now(), change: .Dns, outcome: .Unchanged })
+    if active.is_empty() || !(active[0] is .Activated(_)) { fail ConnectError.Timeout }
+    std.os.write_all(client, [0])?
+    forward_packets(listener, client, control, id, mut state, profile, socket, adapter, remote, mut session, mut stop_fd)?
+}
