@@ -24,6 +24,7 @@ pub enum Event {
     Clock { attempt: u64, now: u64 },
     ContactLost { attempt: u64 },
     NetworkChanged { attempt: u64 },
+    // Forwarding supplies byte increments for each packet.
     Traffic { attempt: u64, rx_bytes: u64, tx_bytes: u64 },
     Down { uid: u64, administrator: bool, target: Option<str> },
     CtrlC { uid: u64, attempt: u64 },
@@ -48,7 +49,7 @@ pub enum Action {
 }
 
 @derive(Copy)
-priv enum Pending { Idle, Endpoint, Apply(Change), Restore(Change) }
+priv enum PendingChange { Idle, Endpoint, Apply(Change), Restore(Change) }
 
 pub struct Connection {
     priv attempt: Option<u64>,
@@ -56,7 +57,7 @@ pub struct Connection {
     priv up: Option<Up>,
     priv started_at: u64,
     priv phase: Phase,
-    priv pending: Pending,
+    priv pending: PendingChange,
     priv handshake_started: bool,
     priv setup_complete: bool,
     priv controller_attached: bool,
@@ -190,8 +191,8 @@ pub fn transition(mut state: Connection, event: Event) -> Vec<Action> {
         }
         .Traffic { attempt, rx_bytes, tx_bytes } => {
             if lifecycle_matches(state, attempt) && state.phase is .Active | .Reconnecting {
-                state.rx_bytes = std.num.max(state.rx_bytes, rx_bytes)
-                state.tx_bytes = std.num.max(state.tx_bytes, tx_bytes)
+                state.rx_bytes = std.u64.saturating_add(state.rx_bytes, rx_bytes)
+                state.tx_bytes = std.u64.saturating_add(state.tx_bytes, tx_bytes)
             }
         }
         .Down { uid, administrator, target } => {
@@ -265,14 +266,16 @@ priv fn lifecycle_activate(mut state: Connection, attempt: u64, mut actions: Vec
 priv fn lifecycle_stop(mut state: Connection, attempt: u64, reason: StopReason, mut actions: Vec<Action>) {
     if state.stop.is_some() { return }
     state.stop = .Some(reason)
-    state.phase = .Protected
     state.controller_attached = false
     actions.push(.StopForwarding(attempt))
-    // An in-flight mutation may still land and must be journaled before reversing it.
-    if !(state.pending is .Apply(_)) { lifecycle_restore_next(mut state, attempt, mut actions) }
+    lifecycle_restore_next(mut state, attempt, mut actions)
 }
 
 priv fn lifecycle_restore_next(mut state: Connection, attempt: u64, mut actions: Vec<Action>) {
+    // Protection, when applied, is the first journal entry and the last to be restored.
+    state.phase = if state.applied_count > 0 && state.applied[0] == .Protection { .Protected } else { .Disconnected }
+    // An in-flight mutation may still land and must be journaled before reversing it.
+    if state.pending is .Apply(_) { return }
     if state.applied_count > 0 {
         let change = state.applied[state.applied_count - 1]
         state.pending = .Restore(change)
