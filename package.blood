@@ -1,0 +1,9 @@
+    ffi: Ffi {
+        symbols: [
+            "if_nametoindex", "launch_activate_socket", "free", "geteuid",
+            "SecKeychainCopyDomainDefault", "SecKeychainGetStatus", "SecKeychainAddGenericPassword",
+            "SecKeychainFindGenericPassword", "SecKeychainItemDelete", "SecKeychainItemFreeContent",
+            "SecKeychainGetPath", "SecKeychainOpen", "CFRelease"
+        ]
+        macos: Link { frameworks: ["Security", "CoreFoundation"] }
+    }

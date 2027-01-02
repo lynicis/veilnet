@@ -1,0 +1,100 @@
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, Launchd, DarwinInterface, Keychain } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--service" {
+            return try {
+                let listener = launch_listener()?
+                defer std.os.close_quiet(move listener)
+                let control = ControlState.new()
+                defer ControlState.close(move control)
+                serve_one(listener, control)?
+                0u8
+            } catch { _ => 3u8 }
+        }
+        if args.len() == 1 && args[0] == "--help" {
+            return try {
+                std.sys.Stdio.write_out("Veilnet — experimental WireGuard client\n  veilnet up <name|./profile.conf> [--foreground] [--timeout seconds] [--verbose|--debug]\n  veilnet down [name]\n  veilnet status [--json]\n  veilnet import <file>\n  veilnet list [--json]\n  veilnet remove <name>\n")?
+                0u8
+            } catch { _ => 1u8 }
+        }
+        let command = try { parse_command(args)? } catch {
+            error => { write_usage_error(error); return CliExit.Usage.code() },
+        }
+        try {
+            let code = match command {
+                .Up(options) => {
+                    if options.is_transient() {
+                        connect_profile(options, read_configuration(options.target)?, .None)?
+                    } else {
+                        let lock = lock_saved_profiles(.Shared)?
+                        let bytes = try { read_saved_locked(options.target)? } catch {
+                            error => { std.os.close_quiet(move lock); fail error },
+                        }
+                        connect_profile(options, move bytes, .Some(move lock))?
+                    }
+                },
+                .Status(json) => manage(.Status, json)?,
+                .Down(target) => manage(.Down(target.clone()), false)?,
+                .Import(path) => {
+                    let name = import_profile(path)?
+                    std.sys.Stdio.write_out("$name\n")?
+                    0u8
+                },
+                .List(json) => {
+                    std.sys.Stdio.write_out(render_list(list_profiles()?, json))?
+                    0u8
+                },
+                .Remove(name) => {
+                    let lock = lock_saved_profiles(.Exclusive)?
+                    defer std.os.close_quiet(move lock)
+                    let state = current_status()?
+                    remove_saved_locked(name, state.profile)?
+                    0u8
+                },
+            }
+            if code != 0 { report_failure(code) }
+            code
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EACCES || code == std.os.EPERM {
+                    report_failure(3)
+                    3u8
+                } else {
+                    std.sys.Stdio.eprintln("veilnet: local service unavailable or disconnected")
+                    1u8
+                }
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("veilnet: file or device I/O failed")
+                1u8
+            },
+            ControlError.InvalidProfile | ControlError.InvalidTimeout => {
+                report_failure(2)
+                2u8
+            },
+            std.json.Bad { .. } | std.Malformed { .. } | ControlError.InvalidFrame |
+            ControlError.FrameTooLarge | ControlError.Unauthenticated | ControlError.Unauthorized |
+            ControlError.SessionConflict | ControlError.ProfileMismatch | ControlError.CleanupInProgress |
+            ControlError.StaleSession | ControlError.GenerationExhausted => {
+                std.sys.Stdio.eprintln("veilnet: invalid service response")
+                1u8
+            },
+            error => {
+                std.sys.Stdio.eprintln("veilnet: ${profile_error_message(error)}")
+                match error {
+                    .InvalidConfig(_) | .InvalidName => 2u8,
+                    .InUse | .Collision => 5u8,
+                    _ => 1u8,
+                }
+            },
+        }
+    }
+priv fn report_failure(code: u8) needs { std.sys.Stdio } {
+    let reason = match code {
+        2 => "invalid or unsupported tunnel configuration",
+        3 => "not authorized to control this tunnel",
+        4 => "first handshake timed out",
+        5 => "tunnel already active or profile mismatch",
+        _ => "operation failed",
+    }
+    std.sys.Stdio.eprintln("veilnet: $reason")

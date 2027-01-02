@@ -1,0 +1,35 @@
+namespace veilnet
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try {
+            let args = std.os.args()
+            let port = args[0]
+            let psk = if args.len() > 1 { "PresharedKey=gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A=\n" } else { "" }
+            let text = "[Interface]\nAddress=10.0.0.1/32\nPrivateKey=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\n[Peer]\nPublicKey=WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns=\n${psk}AllowedIPs=10.0.0.2/32\nEndpoint=127.0.0.1:$port\n"
+            let profile = parse_profile(text)?
+            defer Profile.release(move profile)
+            let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move fd)
+            let remote = std.sys.SocketAddr.parse("127.0.0.1:$port")?
+            let session = authenticate(profile, fd, remote, 3, -1)?
+            defer session.wipe()
+            std.sys.Stdio.write_out("Blood: handshake authenticated\n")?
+            let ip: [u8; 20] = [69,0,0,20,0,1,0,0,64,253,101,234,10,0,0,1,10,0,0,2]
+            let wire = [0u8; 128]
+            let n = seal_ip(mut session, profile.peer, ip, mut wire, std.sys.Clock.now())?
+            send_datagram(fd, remote, wire[0..n])?
+            let datagram = std.bytes.Bytes.new()
+            let sender = receive_datagram(fd, mut datagram)?
+            if sender != remote { return 5 }
+            let recovered = [0u8; 128]
+            let size = open_ip(mut session, profile.peer, datagram, mut recovered, std.sys.Clock.now())?
+            if size != 20 || std.bytes.load_u32_be(recovered, 12) != 0x0a000002 || std.bytes.load_u32_be(recovered, 16) != 0x0a000001 { return 6 }
+            std.sys.Stdio.write_out("Blood: decrypted reverse IPv4 packet\n")?
+            0
+        } catch {
+            ConnectError.Timeout => 4,
+            _ => 1,
+        }
+    }
+}

@@ -1,0 +1,237 @@
+namespace veilnet
+
+priv const SAVED_FIXTURE: str = "[Interface]\nPrivateKey=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress=10.0.0.1/32\n[Peer]\nPublicKey=WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns=\nPresharedKey=gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A=\nEndpoint=127.0.0.1:1234\nAllowedIPs=10.0.0.2/32\n"
+
+priv struct ProfileTestVault {
+    data: Map<str, Vec<u8>>,
+    locked: bool,
+    obstruct_publish: Option<str>,
+    obstruct_delete: bool,
+}
+
+priv layer ProfileTestKeys(move state: std.sync.Shared<std.sync.Mutex<ProfileTestVault>>): ProfileKeys needs { std.sys.Fs } {
+    fn location() -> str fails { ProfileError } { "/memory/keychain" }
+
+    fn add(location: str, account: str, payload: [u8]) fails { ProfileError } {
+        let outcome: Result<Option<str>, ProfileError> = state.with_mutex { mut vault =>
+            try {
+                if vault.locked { fail .KeychainUnavailable }
+                if vault.data.contains(account) { fail .Collision }
+                let copy = Vec.with_capacity<u8>(payload.len())
+                copy.push_bytes(payload)
+                vault.data.insert(account.clone(), move copy)
+                vault.obstruct_publish.clone()
+            }
+        }
+        if outcome? is .Some(path) {
+            try { std.sys.Fs.create_dir_mode(path, 448)? } catch { std.sys.IoError { .. } => fail .Metadata }
+        }
+        if location != "/memory/keychain" { fail .KeychainUnavailable }
+    }
+
+    fn read(location: str, account: str) -> std.bytes.Bytes fails { ProfileError } {
+        let outcome: Result<std.bytes.Bytes, ProfileError> = state.with_mutex { vault =>
+            try {
+                if vault.locked { fail .KeychainUnavailable }
+                let payload = try { vault.data.get(account)? } catch { _ => fail .Missing }
+                std.bytes.Bytes.from_vec(move payload)
+            }
+        }
+        if location != "/memory/keychain" { fail .KeychainUnavailable }
+        outcome?
+    }
+
+    fn delete(location: str, account: str) fails { ProfileError } {
+        let outcome: Result<(), ProfileError> = state.with_mutex { mut vault =>
+            try {
+                if vault.locked || vault.obstruct_delete { fail .KeychainUnavailable }
+                let _ = vault.data.remove(account)
+            }
+        }
+        if location != "/memory/keychain" { fail .KeychainUnavailable }
+        outcome?
+    }
+}
+
+priv fn profile_test_vault() -> std.sync.Shared<std.sync.Mutex<ProfileTestVault>> {
+    std.sync.Shared.new_mutex(ProfileTestVault {
+        data: Map.new<str, Vec<u8>>(), locked: false, obstruct_publish: .None, obstruct_delete: false,
+    })
+}
+
+priv fn setup_profile_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode("/saved", 448)?
+    std.sys.Fs.create_dir_mode("/other", 448)?
+    std.sys.Fs.write("/home.conf", std.bytes.of_str(SAVED_FIXTURE))?
+    std.sys.Fs.write("/other/home.conf", std.bytes.of_str(SAVED_FIXTURE))?
+}
+
+test "profiles_imported_copy_isolated_from_source_and_metadata" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        setup_profile_files()?
+        let vault = profile_test_vault()
+        defer std.sync.Shared.release_mutex(move vault)
+        let layer_state = vault.share()
+        provide { ProfileTestKeys(move layer_state) } {
+            assert import_profile_at("/saved", "/home.conf", "home")? == "home"
+            assert std.sys.Fs.read_text("/home.conf")? == SAVED_FIXTURE
+            std.sys.Fs.remove("/home.conf")?
+            let data = load_profile_at("/saved", "home")?
+            defer data.zeroize()
+            let expected: [u8] = SAVED_FIXTURE
+            assert data.view_of() == expected
+            let names = list_profiles_at("/saved")?
+            assert render_list(names, true) == "[\"home\"]\n"
+            for entry in std.sys.Fs.list("/saved")? {
+                let disk = std.sys.Fs.read_text("/saved/${entry.name}")?
+                assert !disk.contains("PrivateKey") && !disk.contains("PresharedKey")
+                assert !disk.contains("AQIDBAUG") && !disk.contains("gYKDhIWG")
+            }
+            let duplicate = try { let _ = import_profile_at("/saved", "/other/home.conf", "home")?; false } catch {
+                ProfileError.Collision => true,
+                _ => false,
+            }
+            assert duplicate
+        }
+    }
+}
+
+test "profiles_reject_unsafe_names_and_redact_invalid_configuration" {
+    assert profile_import_name("/other/dot.home.conf")? == "dot.home"
+    assert (try { let _ = profile_import_name("/other/.secret.conf")?; false } catch { ProfileError.InvalidName => true, _ => false })
+    assert (try { let _ = profile_import_name("/other/name.txt")?; false } catch { ProfileError.InvalidName => true, _ => false })
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        setup_profile_files()?
+        std.sys.Fs.write("/home.conf", std.bytes.of_str("[Interface]\nPrivateKey=secret-value-never-log\n"))?
+        let vault = profile_test_vault()
+        defer std.sync.Shared.release_mutex(move vault)
+        let layer_state = vault.share()
+        provide { ProfileTestKeys(move layer_state) } {
+            let error = try { let _ = import_profile_at("/saved", "/home.conf", "home")?; "no error" } catch {
+                e => profile_error_message(e),
+            }
+            assert error != "no error" && !error.contains("secret-value-never-log")
+            assert list_profiles_at("/saved")?.len() == 0
+            assert (try { let _ = load_profile_at("/saved", "../home")?; false } catch { ProfileError.InvalidName => true, _ => false })
+        }
+    }
+}
+
+test "profiles_locked_store_and_active_remove_preserve_profiles" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        setup_profile_files()?
+        let vault = profile_test_vault()
+        defer std.sync.Shared.release_mutex(move vault)
+        let layer_state = vault.share()
+        provide { ProfileTestKeys(move layer_state) } {
+            assert import_profile_at("/saved", "/home.conf", "home")? == "home"
+            assert (try { remove_profile_at("/saved", "home", .Some("HOME"))?; false } catch { ProfileError.InUse => true, _ => false })
+            vault.with_mutex { mut v => v.locked = true }
+            assert (try { let _ = load_profile_at("/saved", "home")?; false } catch { ProfileError.KeychainUnavailable => true, _ => false })
+            assert (try { remove_profile_at("/saved", "home", .None)?; false } catch { ProfileError.KeychainUnavailable => true, _ => false })
+            assert render_list(list_profiles_at("/saved")?, true) == "[\"home\"]\n"
+            assert (try { let _ = import_profile_at("/saved", "/other/home.conf", "spare")?; false } catch { ProfileError.KeychainUnavailable => true, _ => false })
+            vault.with_mutex { mut v => v.locked = false }
+            remove_profile_at("/saved", "home", .None)?
+            assert list_profiles_at("/saved")?.len() == 0
+        }
+        assert vault.with_mutex { v => v.data.len() } == 0
+    }
+}
+
+priv layer ProfilePartialWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..1])?
+        fail std.sys.IoError { kind: .Other { code: 28 }, path: "" }
+    }
+    ..
+}
+
+test "profiles_partial_metadata_write_leaves_no_profile_or_secret" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        setup_profile_files()?
+        let vault = profile_test_vault()
+        defer std.sync.Shared.release_mutex(move vault)
+        let layer_state = vault.share()
+        provide { ProfileTestKeys(move layer_state) } {
+            provide { ProfilePartialWrite } {
+                assert (try { let _ = import_profile_at("/saved", "/home.conf", "home")?; false } catch { ProfileError.Metadata => true, _ => false })
+            }
+            assert std.sys.Fs.list("/saved")?.len() == 0
+            assert vault.with_mutex { v => v.data.len() } == 0
+            assert import_profile_at("/saved", "/home.conf", "home")? == "home"
+        }
+    }
+}
+
+test "profiles_failed_publish_rolls_back_only_the_new_item" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        setup_profile_files()?
+        let vault = profile_test_vault()
+        defer std.sync.Shared.release_mutex(move vault)
+        let layer_state = vault.share()
+        provide { ProfileTestKeys(move layer_state) } {
+            assert import_profile_at("/saved", "/home.conf", "home")? == "home"
+            vault.with_mutex { mut v => v.obstruct_publish = .Some("/saved/spare.profile") }
+            assert (try { let _ = import_profile_at("/saved", "/home.conf", "spare")?; false } catch { ProfileError.Metadata => true, _ => false })
+            assert render_list(list_profiles_at("/saved")?, true) == "[\"home\"]\n"
+            let data = load_profile_at("/saved", "home")?
+            defer data.zeroize()
+            let expected: [u8] = SAVED_FIXTURE
+            assert data.view_of() == expected
+        }
+        assert vault.with_mutex { v => v.data.len() } == 1
+    }
+}
+
+test "profiles_failed_rollback_is_retried_without_exposing_import" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        setup_profile_files()?
+        let vault = profile_test_vault()
+        defer std.sync.Shared.release_mutex(move vault)
+        vault.with_mutex { mut v =>
+            v.obstruct_publish = .Some("/saved/home.profile")
+            v.obstruct_delete = true
+        }
+        let layer_state = vault.share()
+        provide { ProfileTestKeys(move layer_state) } {
+            assert (try { let _ = import_profile_at("/saved", "/home.conf", "home")?; false } catch { ProfileError.RecoveryRequired => true, _ => false })
+            assert list_profiles_at("/saved")?.len() == 0
+            std.sys.Fs.remove("/saved/home.profile")?
+            vault.with_mutex { mut v => v.obstruct_delete = false }
+            remove_profile_at("/saved", "home", .None)?
+        }
+        assert vault.with_mutex { v => v.data.len() } == 0
+    }
+}
+
+test "profiles_reference_copied_to_another_name_cannot_delete_its_item" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        setup_profile_files()?
+        let vault = profile_test_vault()
+        defer std.sync.Shared.release_mutex(move vault)
+        let layer_state = vault.share()
+        provide { ProfileTestKeys(move layer_state) } {
+            let _ = import_profile_at("/saved", "/home.conf", "home")?
+            let reference = std.sys.Fs.read("/saved/home.profile")?
+            std.sys.Fs.write("/saved/other.profile", reference)?
+            assert (try { let _ = load_profile_at("/saved", "other")?; false } catch { ProfileError.Missing => true, _ => false })
+            remove_profile_at("/saved", "other", .None)?
+            let data = load_profile_at("/saved", "home")?
+            defer data.zeroize()
+            let expected: [u8] = SAVED_FIXTURE
+            assert data.view_of() == expected
+        }
+    }
+}
+
+test "profiles_direct_file_read_does_not_open_a_store" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/home.conf", std.bytes.of_str(SAVED_FIXTURE))?
+        let data = read_configuration("/home.conf")?
+        defer data.zeroize()
+        let profile = parse_profile(data.view_of())?
+        profile.release()
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}

@@ -104,14 +104,19 @@ priv fn manage_active(mut reader: ControlReader, mut batch: std.os.PollBatch, li
         return .None
     }
     let expired = now - reader.started >= 2 * SECOND_NS
-    if !expired && batch.items[4].revents == 0 { return .None }
-    let done = !expired && (read_control(mut reader) ?? true)
-    if !expired && !done { return .None }
+    let done = false
+    if batch.items[4].revents != 0 {
+        match try read_control(mut reader) {
+            .Ok(true) => done = true,
+            .Ok(false) if !expired => return .None,
+            _ => (),
+        }
+    } else if !expired { return .None }
     batch.items[0].fd = listener.borrow().raw_fd()
     batch.items[4].fd = -1
     let handle = std.os.from_raw(reader.raw)
     reader.raw = -1
-    if !expired && handle_active(handle, reader.frame[0..reader.used], control, state) {
+    if done && handle_active(handle, reader.frame[0..reader.used], control, state) {
         return .Some(std.os.into_raw(move handle))
     }
     std.os.close_quiet(move handle)
@@ -176,7 +181,7 @@ priv fn serve_tunnel(listener: std.os.Fd, client: std.os.Fd, control: ControlSta
     defer std.os.close_quiet(move adapter)
     let actions = transition(mut state, .Applied { attempt, now: std.sys.Clock.now(), change: .Adapter, outcome: .Applied })
     if actions.is_empty() || !(actions[0] is .StartHandshake(_)) { fail ConnectError.Timeout }
-    let session = authenticate(profile, socket, remote, options.timeout)?
+    let session = authenticate(profile, socket, remote, options.timeout, client.borrow().raw_fd())?
     defer session.wipe()
     let _ = transition(mut state, .Authenticated { attempt, now: std.sys.Clock.now(), reported_at: wall_seconds() })
     if !(state.status().phase is .Starting) { fail ConnectError.Timeout }

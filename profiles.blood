@@ -1,0 +1,297 @@
+namespace veilnet
+
+pub enum ProfileError {
+    InvalidName, InvalidConfig(ConfigError), ReadSource, Collision, InUse, Missing,
+    Metadata, KeychainUnavailable, RecoveryRequired,
+}
+
+pub fn profile_error_message(error: ProfileError) -> str {
+    match error {
+        .InvalidName => "invalid profile name or configuration filename",
+        .InvalidConfig(detail) => "invalid configuration: $detail",
+        .ReadSource => "could not read the configuration file",
+        .Collision => "a saved profile with that name already exists",
+        .InUse => "cannot remove a profile while it is in use",
+        .Missing => "saved profile not found",
+        .Metadata => "could not access saved profile metadata",
+        .KeychainUnavailable => "the user Keychain is locked or unavailable",
+        .RecoveryRequired => "profile update could not be rolled back; retry removal to finish cleanup",
+    }
+}
+
+priv service ProfileKeys {
+    fn location() -> str fails { ProfileError };
+    fn add(location: str, account: str, payload: [u8]) fails { ProfileError };
+    fn read(location: str, account: str) -> std.bytes.Bytes fails { ProfileError };
+    fn delete(location: str, account: str) fails { ProfileError };
+}
+
+priv const PROFILE_SUFFIX: str = ".profile"
+priv const PROFILE_TOKEN_LEN: u64 = 36
+priv const PROFILE_KEYCHAIN_PATH_MAX: u64 = 1024
+
+priv fn profile_check_name(name: [u8]) fails { ProfileError } {
+    try { control_check_profile(name)? } catch { _ => fail .InvalidName }
+}
+
+priv fn profile_import_name(path: str) -> str fails { ProfileError } {
+    let file = std.path.OsPath.from_str(path)
+    let .Some(leaf) = file.file_name() else { fail .InvalidName }
+    if leaf.len() <= 5 || leaf[leaf.len() - 5..] != b".conf" { fail .InvalidName }
+    let stem = leaf[..leaf.len() - 5]
+    profile_check_name(stem)?
+    try { std.bytes.to_str_ascii(stem)? } catch { _ => fail .InvalidName }
+}
+
+priv fn profile_root() -> str needs { std.sys.Env } fails { ProfileError } {
+    // Elevated invocations must not create metadata or reach a different user's credential store.
+    let .Some(uid) = std.os.current_euid() else { fail .Metadata }
+    if uid == 0 { fail .Metadata }
+    let .Some(base) = std.sys.config_dir() else { fail .Metadata }
+    if !std.path.is_abs(base) { fail .Metadata }
+    std.path.join(base, "veilnet")
+}
+
+priv fn profile_lock(root: str, create: bool, mode: std.os.FlockMode) -> Option<std.os.Fd>
+needs { std.sys.Fs, std.os.Libc } fails { ProfileError } {
+    try {
+        if create && !std.sys.Fs.exists(root)? {
+            let parent = try { std.path.parent(root)? } catch { _ => fail ProfileError.Metadata }
+            std.sys.Fs.make_dir_all(parent)?
+            try { std.sys.Fs.create_dir_mode(root, 448)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => (),
+                e => fail e,
+            }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        }
+        let opened = try { Option.Some(std.sys.Fs.open(root, .ReadNonBlockNoFollow)?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            e => fail e,
+        }
+        if move opened is .Some(dir) {
+            errdefer std.sys.Fs.close_quiet(move dir)
+            let stat = std.sys.Fs.stat_fd(dir)?
+            if !(stat.kind is .Dir) || (stat.mode & 63) != 0 { fail ProfileError.Metadata }
+            let native = try { dir.fstat()? } catch { _ => fail ProfileError.Metadata }
+            if std.os.current_euid() != .Some(std.sys.stat_uid(native)) { fail ProfileError.Metadata }
+            std.sys.Fs.lock(dir, mode)?
+            return .Some(move dir)
+        }
+        .None
+    } catch {
+        std.sys.IoError { .. } => fail .Metadata,
+        e => fail e,
+    }
+}
+
+pub fn import_profile(path: str) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, Keychain, std.Unsafe } fails { ProfileError } {
+    let name = profile_import_name(path)?
+    let root = profile_root()?
+    let .Some(lock) = profile_lock(root, true, .Exclusive)? else { fail .Metadata }
+    defer std.sys.Fs.close_quiet(move lock)
+    provide { MacOSProfileKeys } { import_profile_at(root, path, name)? }
+}
+
+// The CLI also holds these locks across named admission and the removal status check.
+priv fn lock_saved_profiles(mode: std.os.FlockMode) -> std.os.Fd
+needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { ProfileError } {
+    let .Some(lock) = profile_lock(profile_root()?, false, mode)? else { fail .Missing }
+    move lock
+}
+
+/// The returned buffer contains credentials. The caller owns it and must zeroize it.
+priv fn read_saved_locked(name: str) -> std.bytes.Bytes
+needs { std.sys.Env, std.sys.Fs, Keychain, std.Unsafe } fails { ProfileError } {
+    let root = profile_root()?
+    provide { MacOSProfileKeys } { load_profile_at(root, name)? }
+}
+
+priv fn remove_saved_locked(name: str, active: Option<str>)
+needs { std.sys.Env, std.sys.Fs, Keychain, std.Unsafe } fails { ProfileError } {
+    let root = profile_root()?
+    provide { MacOSProfileKeys } { remove_profile_at(root, name, active)? }
+}
+
+pub fn list_profiles() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { ProfileError } {
+    let root = profile_root()?
+    let .Some(lock) = profile_lock(root, false, .Shared)? else { return Vec.new<str>() }
+    defer std.sys.Fs.close_quiet(move lock)
+    list_profiles_at(root)?
+}
+
+priv fn profile_check_removal(name: str, active: Option<str>) fails { ProfileError } {
+    profile_check_name(name)?
+    if active is .Some(current) && std.text.eq_ignore_ascii_case(name, current) { fail .InUse }
+}
+
+priv fn profile_account(name: str, token: str) -> str {
+    // Common macOS volumes compare filenames case-insensitively; match the same account there.
+    "${std.text.ascii_lower_str(name)}:$token"
+}
+
+priv fn profile_reference(path: str, name: str) -> (str, str) needs { std.sys.Fs } fails { ProfileError } {
+    let data = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd)?
+        let limit = PROFILE_TOKEN_LEN + PROFILE_KEYCHAIN_PATH_MAX
+        if !(stat.kind is .File) || stat.len <= PROFILE_TOKEN_LEN || stat.len > limit { fail ProfileError.Metadata }
+        let bytes = std.bytes.Bytes.with_capacity(stat.len)
+        while bytes.len() < stat.len {
+            if std.sys.Fs.read_some_max(fd, mut bytes, stat.len - bytes.len())? == 0 { fail ProfileError.Metadata }
+        }
+        bytes
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .Missing,
+        std.sys.IoError { .. } => fail .Metadata,
+        e => fail e,
+    }
+    let token = try { data.to_str_range(0, PROFILE_TOKEN_LEN)? } catch { _ => fail .Metadata }
+    let uuid = try { std.Uuid.parse(token)? } catch { _ => fail .Metadata }
+    if uuid.version() != 4 || uuid.text() != token { fail .Metadata }
+    let location = try { data.to_str_range(PROFILE_TOKEN_LEN, data.len())? } catch { _ => fail .Metadata }
+    if !std.path.is_abs(location) || location.contains("\0") { fail .Metadata }
+    (location, profile_account(name, token))
+}
+
+priv fn profile_exists(path: str) -> bool needs { std.sys.Fs } fails { ProfileError } {
+    try { std.sys.Fs.exists(path)? } catch { _ => fail .Metadata }
+}
+
+priv fn profile_sync_dir(root: str) needs { std.sys.Fs } fails { ProfileError } {
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))? } catch { _ => fail .Metadata }
+}
+
+priv fn profile_rename(source: str, destination: str) needs { std.sys.Fs } fails { ProfileError } {
+    try { std.sys.Fs.rename(source, destination)? } catch { _ => fail .Metadata }
+}
+
+priv fn profile_forget(path: str) needs { std.sys.Fs } fails { ProfileError } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => (),
+        _ => fail .Metadata,
+    }
+}
+
+priv fn profile_stage(root: str, pending: str, metadata: str) needs { std.sys.Fs } fails { ProfileError } {
+    let scratch = "$root/.staging"
+    profile_forget(scratch)?
+    try {
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(scratch), .CreateNew, 384)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, metadata)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.rename(scratch, pending)?
+    } catch {
+        _ => {
+            profile_forget(scratch)?
+            fail .Metadata
+        },
+    }
+    profile_sync_dir(root)?
+}
+
+priv fn profile_clear_pending(root: str, pending: str) needs { std.sys.Fs } fails { ProfileError } {
+    profile_forget(pending)?
+    profile_sync_dir(root)?
+}
+
+priv fn profile_cleanup(root: str, pending: str, location: str, account: str) needs { std.sys.Fs, ProfileKeys } fails { ProfileError } {
+    ProfileKeys.delete(location, account)?
+    profile_clear_pending(root, pending)?
+}
+
+priv fn import_profile_at(root: str, path: str, name: str) -> str
+needs { std.sys.Fs, std.sys.Random, ProfileKeys } fails { ProfileError } {
+    profile_check_name(name)?
+    let published = "$root/$name$PROFILE_SUFFIX"
+    if profile_exists(published)? { fail .Collision }
+    let data = try { read_configuration(path)? } catch { _ => fail .ReadSource }
+    defer data.zeroize()
+    let parsed = try { parse_profile(data.view_of())? } catch { e => fail .InvalidConfig(e) }
+    parsed.release()
+
+    // A pending reference is durable before we touch the Keychain, but is never listed or loaded.
+    let pending = "$root/.pending-$name"
+    if profile_exists(pending)? {
+        let (old_location, old_account) = profile_reference(pending, name)?
+        profile_cleanup(root, pending, old_location, old_account)?
+    }
+    let location = ProfileKeys.location()?
+    let token = try { (std.Uuid.v4()?).text() } catch { _ => fail .KeychainUnavailable }
+    let account = profile_account(name, token)
+    profile_stage(root, pending, "$token$location")?
+    try { ProfileKeys.add(location, account, data.view_of())? } catch {
+        e => {
+            // Add never replaces an item; a failed add did not grant ownership to delete it.
+            profile_clear_pending(root, pending)?
+            fail e
+        },
+    }
+    try { profile_rename(pending, published)? } catch {
+        e => {
+            try { profile_cleanup(root, pending, location, account)? } catch { _ => fail .RecoveryRequired }
+            fail e
+        },
+    }
+    // Don't delete a credential unless its pending reference is durable again.
+    try { profile_sync_dir(root)? } catch {
+        e => {
+            try {
+                profile_rename(published, pending)?
+                profile_sync_dir(root)?
+                profile_cleanup(root, pending, location, account)?
+            } catch { _ => fail .RecoveryRequired }
+            fail e
+        },
+    }
+    name.clone()
+}
+
+priv fn load_profile_at(root: str, name: str) -> std.bytes.Bytes needs { std.sys.Fs, ProfileKeys } fails { ProfileError } {
+    profile_check_name(name)?
+    let (location, account) = profile_reference("$root/$name$PROFILE_SUFFIX", name)?
+    ProfileKeys.read(location, account)?
+}
+
+priv fn remove_profile_at(root: str, name: str, active: Option<str>) needs { std.sys.Fs, ProfileKeys } fails { ProfileError } {
+    profile_check_removal(name, active)?
+    let published = "$root/$name$PROFILE_SUFFIX"
+    let pending = "$root/.pending-$name"
+    if profile_exists(pending)? {
+        let (location, account) = profile_reference(pending, name)?
+        profile_cleanup(root, pending, location, account)?
+        return
+    }
+    let (location, account) = profile_reference(published, name)?
+    profile_rename(published, pending)?
+    try {
+        profile_sync_dir(root)?
+        ProfileKeys.delete(location, account)?
+    } catch {
+        e => {
+            try { profile_rename(pending, published)? } catch { _ => fail .RecoveryRequired }
+            fail e
+        },
+    }
+    // Keep the recovery reference if unlink fails after successful Keychain deletion.
+    try { profile_clear_pending(root, pending)? } catch { _ => fail .RecoveryRequired }
+}
+
+priv fn list_profiles_at(root: str) -> Vec<str> needs { std.sys.Fs } fails { ProfileError } {
+    let entries = try { std.sys.Fs.list(root)? } catch { _ => fail .Metadata }
+    let names = Vec.new<str>()
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(PROFILE_SUFFIX) { continue }
+        let leaf = entry.name
+        let stem = leaf[..leaf.len() - PROFILE_SUFFIX.len()]
+        try { profile_check_name(stem)? } catch { _ => continue }
+        let name = try { std.bytes.to_str_ascii(stem)? } catch { _ => continue }
+        names.push(move name)
+    }
+    names.sort()
+    names
+}

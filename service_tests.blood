@@ -47,14 +47,14 @@ test "service_partial_control_frame_does_not_hold_the_packet_loop" {
 }
 
 test "service_zero_deadline_no_udp_packet" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let profile = parse_profile(split_config("10.0.0.2/32"))?
         defer Profile.release(move profile)
         let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move fd)
         let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
         let expired = try {
-            let session = authenticate(profile, fd, address, 0)?
+            let session = authenticate(profile, fd, address, 0, -1)?
             session.wipe()
             false
         } catch {
@@ -63,5 +63,18 @@ test "service_zero_deadline_no_udp_packet" {
         }
         assert expired
         assert std.sys.Net.readable(fd)? == 0
+        let (client, control) = std.os.unix_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move control)
+        std.os.write_all(client, [1])?
+        let cancelled = try {
+            let result = authenticate(profile, fd, address, 15, control.borrow().raw_fd())?
+            result.wipe()
+            false
+        } catch {
+            ConnectError.Cancelled => true,
+            _ => false,
+        }
+        assert cancelled
     }
 }

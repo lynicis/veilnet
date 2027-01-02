@@ -1,0 +1,30 @@
+#!/bin/sh
+# Build the proposed upstream stdlib in a disposable checkout, never in ~/.blood.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+patches=$root/.scratch/veilnet-client/upstream
+base=427981f4d5a53da52eaa1f70b75170bd23c2de46
+case $(blood -V) in
+    'blood 0.0.25 '*) ;;
+    *) echo 'Veilnet development requires Blood 0.0.25.' >&2; exit 1 ;;
+esac
+key=$(cat "$patches"/*.patch | shasum -a 256 | cut -d ' ' -f 1)
+cache=${VEILNET_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/Library/Caches}}/veilnet/$base
+store=$cache/$key
+if [ ! -f "$store/sysroot.k2" ]; then
+    mkdir -p "$cache"
+    tmp=$(mktemp -d "$cache/build.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    git clone -q --depth 1 --branch v0.0.25 --single-branch https://github.com/anomalyco/blood.git "$tmp/blood" >&2
+    (
+        cd "$tmp/blood"
+        test "$(git rev-parse HEAD)" = "$base"
+        git apply "$patches"/*.patch
+        blood build --std-store "$tmp/store"
+    ) >&2
+    if [ ! -d "$store" ]; then mv "$tmp/store" "$store"; fi
+    rm -rf "$tmp"
+    trap - EXIT
+fi
+export BLOOD_STD_STORE=$store
+exec blood "$@"

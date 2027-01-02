@@ -15,6 +15,23 @@ priv fn send_keepalive(fd: std.os.Fd, remote: std.sys.SocketAddr, mut session: S
     send_datagram(fd, remote, bytes[0..n])?
 }
 
+priv fn discard_attempt(move attempt: Option<Pending>) {
+    if move attempt is .Some(pending) { Pending.release(move pending) }
+}
+
+priv fn finish_rekey(mut attempt: Option<Pending>, peer: Peer, fd: std.os.Fd, remote: std.sys.SocketAddr,
+    packet: [u8], now: u64) -> Option<Session> needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(pending) = std.Option.take(mut attempt) else { return .None }
+    errdefer Pending.release(move pending)
+    let result = attempt_reply(mut pending, peer, fd, remote, packet, now)?
+    if result.is_some() {
+        Pending.release(move pending)
+    } else {
+        discard_attempt(std.mem.replace(mut attempt, .Some(move pending)))
+    }
+    move result
+}
+
 priv fn forward_packets(listener: std.os.Fd, client: std.os.Fd, control: ControlState, id: SessionId,
     mut state: Connection, profile: Profile, socket: std.os.Fd, adapter: std.os.Fd,
     destination: std.sys.SocketAddr, mut session: Session, mut stop_fd: Option<i32>)
@@ -34,6 +51,9 @@ priv fn forward_packets(listener: std.os.Fd, client: std.os.Fd, control: Control
     defer std.mem.volatile_zero(mut frame[0..65539])
     let last_sent = std.sys.Clock.now()
     let interval = (profile.peer.keepalive ?? 0).to_u64() * SECOND_NS
+    let rekey: Option<Pending> = .None
+    defer discard_attempt(move rekey)
+    let next_try = session.created_ns + 120 * SECOND_NS
     loop {
         let _ = std.os.Libc.poll(mut poll, std.ffi.CNfds.from_u64(5), 1000)?
         stop_fd = manage_active(mut reader, mut poll, listener, control, state, std.sys.Clock.now())
@@ -47,21 +67,33 @@ priv fn forward_packets(listener: std.os.Fd, client: std.os.Fd, control: Control
             let _ = transition(mut state, .ControllerLost { attempt: id.generation })
         }
         let now = std.sys.Clock.now()
-        if now - session.created_ns >= 120 * SECOND_NS {
-            let next = authenticate(profile, socket, remote, 15)?
-            session.wipe()
-            session = move next
-            send_keepalive(socket, remote, mut session, profile.peer)?
-            last_sent = std.sys.Clock.now()
-            let _ = transition(mut state, .Authenticated { attempt: id.generation, now: last_sent, reported_at: wall_seconds() })
-            continue
+        // A slow or lost rekey must not stall IP traffic, status or deliberate shutdown.
+        if now >= next_try {
+            let next = start_attempt(profile, socket, remote, now)?
+            discard_attempt(std.mem.replace(mut rekey, .Some(move next)))
+            next_try = now + handshake_delay()?
         }
-        if interval != 0 && now - last_sent >= interval {
+        if !session.wiped && transport_expired(session, now) {
+            session.wipe()
+            let _ = transition(mut state, .ContactLost { attempt: id.generation })
+        }
+        if !session.wiped && interval != 0 && now - last_sent >= interval {
             send_keepalive(socket, remote, mut session, profile.peer)?
             last_sent = now
         }
         if poll.items[2].revents != 0 {
             let from = receive_datagram(socket, mut incoming)?
+            if from == remote && incoming.len() > 0 && incoming.view_of()[0] != 4 {
+                if finish_rekey(mut rekey, profile.peer, socket, remote, incoming, now)? is .Some(next) {
+                    session.wipe()
+                    session = move next
+                    send_keepalive(socket, remote, mut session, profile.peer)?
+                    last_sent = now
+                    next_try = now + 120 * SECOND_NS
+                    let _ = transition(mut state, .Authenticated { attempt: id.generation, now, reported_at: wall_seconds() })
+                }
+                continue
+            }
             let .Ok(n) = try open_ip(mut session, profile.peer, incoming, mut frame[4..65539], now) else { continue }
             remote = from
             record_traffic(mut state, id, incoming.len(), 0)

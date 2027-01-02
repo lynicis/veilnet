@@ -1,0 +1,116 @@
+namespace veilnet
+
+extern service Keychain {
+    fn default_for_domain(domain: u32, @ptr mut out: [u64]) -> i32 = "SecKeychainCopyDomainDefault";
+    fn status(keychain: u64, @ptr mut flags: [u32]) -> i32 = "SecKeychainGetStatus";
+    fn path(keychain: u64, @ptr mut size: [u32], @ptr mut out: [u8]) -> i32 = "SecKeychainGetPath";
+    fn open(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "SecKeychainOpen";
+    fn add(keychain: u64, service_len: u32, @ptr service_name: [u8], account_len: u32,
+        @ptr account: [u8], size: u32, @ptr data: [u8], out_item: u64) -> i32 = "SecKeychainAddGenericPassword";
+    fn find(keychain: u64, service_len: u32, @ptr service_name: [u8], account_len: u32,
+        @ptr account: [u8], @ptr mut size: [u32], @ptr mut data: [u64], @ptr mut item: [u64]) -> i32 = "SecKeychainFindGenericPassword";
+    fn delete(item: u64) -> i32 = "SecKeychainItemDelete";
+    fn free_content(attributes: u64, data: u64) -> i32 = "SecKeychainItemFreeContent";
+    fn release(object: u64) = "CFRelease";
+}
+
+priv const KEYCHAIN_SERVICE: str = "org.veilnet.profile.v1"
+priv const KEYCHAIN_USER_DOMAIN: u32 = 0
+priv const KEYCHAIN_UNLOCKED: u32 = 1
+priv const KEYCHAIN_DUPLICATE: i32 = -25299
+priv const KEYCHAIN_NOT_FOUND: i32 = -25300
+
+priv fn keychain_require_unlock(handle: u64) needs { Keychain } fails { ProfileError } {
+    let flags = [0u32; 1]
+    if Keychain.status(handle, mut flags) != 0 || (flags[0] & KEYCHAIN_UNLOCKED) == 0 { fail .KeychainUnavailable }
+}
+
+priv fn keychain_location() -> str needs { Keychain } fails { ProfileError } {
+    let ref = [0u64; 1]
+    if Keychain.default_for_domain(KEYCHAIN_USER_DOMAIN, mut ref) != 0 || ref[0] == 0 { fail .KeychainUnavailable }
+    let handle = ref[0]
+    defer Keychain.release(handle)
+    keychain_require_unlock(handle)?
+    let path = [0u8; 1024] // Darwin MAXPATHLEN, including room for the terminating NUL.
+    let size = [path.len().to_u32()]
+    if Keychain.path(handle, mut size, mut path) != 0 || size[0] == 0 || size[0].to_u64() > path.len() {
+        fail .KeychainUnavailable
+    }
+    try { std.text.from_utf8_slice(path[..size[0].to_u64()])? } catch { _ => fail .KeychainUnavailable }
+}
+
+priv fn keychain_open(location: str) -> u64 needs { Keychain } fails { ProfileError } {
+    let ref = [0u64; 1]
+    let status = provide { std.mem.Arena } {
+        let path = try { std.ffi.CStr.from_str(location)? } catch { _ => fail .KeychainUnavailable }
+        Keychain.open(path, mut ref)
+    }
+    if status != 0 || ref[0] == 0 { fail .KeychainUnavailable }
+    let handle = ref[0]
+    errdefer Keychain.release(handle)
+    keychain_require_unlock(handle)?
+    handle
+}
+
+priv fn keychain_user_account(account: str) -> str fails { ProfileError } {
+    let .Some(uid) = std.os.current_euid() else { fail .KeychainUnavailable }
+    if uid == 0 { fail .KeychainUnavailable }
+    "$uid:$account"
+}
+
+priv fn keychain_free_secret(data: u64, size: u64) needs { Keychain, std.Unsafe } {
+    if data == 0 { return }
+    let raw = std.ffi.MutPtr.from_raw<u8>(data)
+    for i in 0..size { raw.write_at(i, 0u8) }
+    let _ = Keychain.free_content(0, data)
+}
+
+priv fn keychain_find(handle: u64, account: str) -> Option<(u64, u64, u64)> needs { Keychain, std.Unsafe } fails { ProfileError } {
+    let size = [0u32; 1]
+    let data = [0u64; 1]
+    let item = [0u64; 1]
+    let status = Keychain.find(handle, KEYCHAIN_SERVICE.len().to_u32(), KEYCHAIN_SERVICE,
+        account.len().to_u32(), account, mut size, mut data, mut item)
+    if status == 0 && item[0] != 0 { return .Some((item[0], data[0], size[0].to_u64())) }
+    keychain_free_secret(data[0], size[0].to_u64())
+    if item[0] != 0 { Keychain.release(item[0]) }
+    if status == KEYCHAIN_NOT_FOUND { return .None }
+    fail .KeychainUnavailable
+}
+
+priv layer MacOSProfileKeys: ProfileKeys needs { Keychain, std.Unsafe } {
+    fn location() -> str fails { ProfileError } { keychain_location()? }
+
+    fn add(location: str, account: str, payload: [u8]) fails { ProfileError } {
+        let handle = keychain_open(location)?
+        defer Keychain.release(handle)
+        let scoped = keychain_user_account(account)?
+        let code = Keychain.add(handle, KEYCHAIN_SERVICE.len().to_u32(), KEYCHAIN_SERVICE,
+            scoped.len().to_u32(), scoped, payload.len().to_u32(), payload, 0)
+        if code == KEYCHAIN_DUPLICATE { fail .Collision }
+        if code != 0 { fail .KeychainUnavailable }
+    }
+
+    fn read(location: str, account: str) -> std.bytes.Bytes fails { ProfileError } {
+        let handle = keychain_open(location)?
+        defer Keychain.release(handle)
+        let .Some((item, data, size)) = keychain_find(handle, keychain_user_account(account)?)? else { fail .Missing }
+        defer Keychain.release(item)
+        defer keychain_free_secret(data, size)
+        if size == 0 || size > CONFIG_LIMIT || data == 0 { fail .KeychainUnavailable }
+        let raw = std.ffi.Ptr.from_raw<u8>(data)
+        let bytes = std.bytes.Bytes.with_capacity(size)
+        for i in 0..size { bytes.push_byte(raw.read_at(i)) }
+        bytes
+    }
+
+    fn delete(location: str, account: str) fails { ProfileError } {
+        let handle = keychain_open(location)?
+        defer Keychain.release(handle)
+        let .Some((item, data, size)) = keychain_find(handle, keychain_user_account(account)?)? else { return }
+        defer Keychain.release(item)
+        keychain_free_secret(data, size)
+        let code = Keychain.delete(item)
+        if code != 0 && code != KEYCHAIN_NOT_FOUND { fail .KeychainUnavailable }
+    }
+}
